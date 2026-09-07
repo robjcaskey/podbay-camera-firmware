@@ -81,3 +81,127 @@ The temporary 4x4 mode converts the currently active fine-stream exposure
 through the two modes' line lengths, preserving physical integration time and
 analog gain before restoring that same fine exposure. It does not substitute a
 fixed preview exposure.
+
+## Opt-in live region transactions, extension version 1
+
+The base protocol stays at 26. `REGION_CAPS` on the data port returns
+`OK REGION_CAPS 1`. Existing `STREAM_EYES` sessions remain paired and emit no
+new packet types. Opt in with this exact 15-field line:
+
+```text
+STREAM_REGIONS 1 SESSION SEQ MASK LX LY RX RY W H FRAMES EVERY CW CH
+```
+
+`SESSION` is a nonzero u64, strictly increasing across sessions during this
+service process's lifetime (a host Unix-nanosecond session token is suitable).
+`MASK` is 1 for left, 2 for right, or 3 for both. Zero is rejected. The initial
+applied generation is zero. The remaining arguments retain `STREAM_EYES`
+semantics; use `0 0 0` for disabled context. Coordinates are absolute native
+photosites. Inactive coordinates are remembered but neither validated nor
+cropped nor transmitted. Reintroducing an eye requires a later valid request.
+
+On the control port, enqueue one atomic band/membership/ROI transaction:
+
+```text
+REGION SET 1 SESSION GEN X Y MASK LX LY RX RY W H
+OK REGION QUEUED SESSION GEN
+```
+
+The response acknowledges queuing only. A stale session, non-increasing
+generation, outstanding pending transaction, invalid active rectangle, or
+invalid band returns `ERR ...`. Request storage is bounded to one pending
+transaction. Session retirement clears pending work. The control line is at
+most 512 bytes, with a two-second input deadline. Legacy `ROI SET` is rejected
+during an opted-in session. Focus stays available. Exposure group-hold writes
+are serialized with region application.
+
+Only aligned origin changes of the current same-size native 1x1 band are
+permitted. Its dimensions and receiver graph remain resident. The stream owner
+commits sensor origin under group hold between delivered source sets, verifies
+the register state, drains at most two queued buffers and consumes the existing
+two settling exposures. It then publishes the new band and active membership
+together. A failed transition attempts the previous origin, closes the stream
+without an applied acknowledgement, and terminates the service if rollback
+also fails. This path never silently rebuilds the sensor graph or rewrites
+focus, gain, or exposure registers. Applied geometry is retained in both the
+shared mode and base configuration after stream exit or a later write error.
+
+Each opted-in source set starts with `ORG1`, then optional `OTH1`, then exactly
+the active `ORE1` packets in ascending eye-ID order. `ORG1` uses the standard
+64-byte header: version 1, status 0, format 4, sequence/timestamp shared by the
+following eye/context packets, band origin and physical dimensions, stride 0,
+payload size 48, pixel format and settle 0. Its little-endian payload is:
+
+| Byte offset | Type | Meaning |
+| --- | --- | --- |
+| 0 | u64 | Session |
+| 8 | u64 | Applied generation (unchanged between transactions) |
+| 16 | u32 | Active eye mask |
+| 20, 24 | u32 each | Absolute left x, y |
+| 28, 32 | u32 each | Absolute right x, y |
+| 36, 40 | u32 each | Eye width, height |
+| 44 | u32 | Transition buffers discarded since previous delivered set (0–4) |
+
+Sequence increments include explicitly discarded transition buffers, so the
+next source-set delta is `1 + discarded`. They cannot account for exposures
+the receiver never enqueued. Timestamps preserve the existing camera service
+clock: wall-clock nanoseconds sampled after acquisition/extraction, not sensor
+hardware exposure timestamps. No reconnect or sequence reset occurs for a
+successful transaction. `ORG1` associates delivered pixels with a
+register-attested origin after the retained settling policy. Register readback
+does not independently attest which origin produced a queued DMA buffer:
+same-size old-origin frames have the same dimensions and pixel format. The
+two-frame settling rule therefore remains a hardware-tested assumption to
+recheck for this extension, not a measured physical exposure boundary or a
+zero-frame-loss claim.
+
+## Pending hardware validation procedure
+
+This is a proposed test sequence, not a record of tests already performed.
+Run only after explicitly scheduling an isolated camera-service trial. Record
+the service build identity, current sensor mode, focus status, exposure/frame
+length, test session, source packets and control-send/queue/applied times.
+Keep any evidence under `/mnt/bulk_data/buttercup-eye-tracking`, outside this
+source repository.
+
+1. On a static textured target, independently capture settled references for
+   two aligned, overlapping origins of the same native band. Select eye-sized
+   rectangles with distinct vertical landmarks; constant or repetitive image
+   content cannot distinguish a mislabeled old-origin exposure.
+2. Start one opted-in connection and acquire a paired baseline. Alternate
+   between the two origins for a bounded set of moves, awaiting applied
+   metadata after every queued request. Compare each first delivered crop to
+   both independently settled references using phase-preserving RAW10 data.
+   An origin assertion based only on packet coordinates is insufficient.
+3. Repeat the move while evicting one eye whose remembered rectangle is outside
+   the new band. Require only the surviving eye ID, then restore the old band
+   and both-eye membership in one later generation. Repeat with opposite eye
+   membership. A retained last image must not become a new eye observation.
+4. Require stable session/connection identity, increasing source timestamps,
+   sequence delta `1 + discarded`, matching source keys on every associated
+   context/eye packet, and unchanging geometry within an applied generation.
+   Count delivered sets separately from discarded buffers. Report queue-to-
+   application time and last-old-to-first-new arrival gap independently.
+5. Repeat at nominal and representative longer allowed integration times.
+   Budget the remaining old exposure, two settling acquisitions, one first
+   usable exposure, and measured command/write overhead. Enqueued buffers
+   usually drain without an exposure wait, but that is not a timing guarantee.
+   A fixed one-second deadline cannot establish correct long-exposure behavior.
+   Use one bounded, generation-specific allowance; retain missing-active-eye
+   and ordinary-stream cadence checks outside it.
+6. Read focus status and exposure before and after moves; require unchanged
+   targets and physical integration settings. Exercise duplicate generation,
+   retired session, invalid active rectangle and busy requests; none may
+   produce an applied generation. Close the data connection after queueing and
+   after application, then reconcile `SENSOR GET` and valid membership before
+   restarting. A queued reply alone never establishes the final applied band.
+
+I2C/receiver failure injection remains a separate recoverable-hardware gate.
+Software-injected rollback tests establish control flow only; do not induce a
+device fault by arbitrary register writes or by unloading a live provider.
+
+Hardware-independent service tests require no vendor link libraries:
+
+```sh
+CARGO_TARGET_DIR=/path/outside/repository cargo test --offline --manifest-path camera-service/Cargo.toml
+```

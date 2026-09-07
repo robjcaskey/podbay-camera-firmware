@@ -533,7 +533,7 @@ struct ChnPort {
     port_id: u32,
 }
 
-#[link(name = "mi_sys")]
+#[cfg_attr(not(test), link(name = "mi_sys"))]
 unsafe extern "C" {
     fn MI_SYS_Init(soc: u16) -> i32;
     fn MI_SYS_Exit(soc: u16) -> i32;
@@ -551,7 +551,7 @@ unsafe extern "C" {
     fn MI_SYS_FlushInvCache(address: *mut c_void, size: u32) -> i32;
 }
 
-#[link(name = "mi_sensor")]
+#[cfg_attr(not(test), link(name = "mi_sensor"))]
 unsafe extern "C" {
     fn MI_SNR_InitDev() -> i32;
     fn MI_SNR_DeInitDev() -> i32;
@@ -565,7 +565,7 @@ unsafe extern "C" {
     fn MI_SNR_GetPlaneInfo(pad: u32, plane: u32, info: *mut SensorPlaneInfo) -> i32;
 }
 
-#[link(name = "mi_vif")]
+#[cfg_attr(not(test), link(name = "mi_vif"))]
 unsafe extern "C" {
     fn MI_VIF_CreateDevGroup(group: u32, attr: *mut VifGroupAttr) -> i32;
     fn MI_VIF_DestroyDevGroup(group: u32) -> i32;
@@ -658,6 +658,88 @@ struct LiveEyeRoi {
     eye_width: u32,
     eye_height: u32,
     generation: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RegionRequest {
+    session: u64,
+    generation: u64,
+    x: u32,
+    y: u32,
+    mask: u32,
+    eyes: [(u32, u32); 2],
+    width: u32,
+    height: u32,
+}
+
+#[derive(Default)]
+struct RegionControl {
+    session: Option<u64>,
+    last_session: u64,
+    generation: u64,
+    pending: Option<RegionRequest>,
+    applying: bool,
+    fatal: bool,
+}
+
+impl RegionControl {
+    fn begin(&mut self, session: u64) -> Result<(), String> {
+        if session == 0 || session <= self.last_session || self.session.is_some() {
+            return Err("region session must be fresh and strictly increasing".into());
+        }
+        self.last_session = session;
+        self.session = Some(session);
+        self.generation = 0;
+        self.pending = None;
+        self.applying = false;
+        Ok(())
+    }
+
+    fn queue(&mut self, request: RegionRequest) -> Result<(), String> {
+        if self.session != Some(request.session) {
+            return Err("stale region session".into());
+        }
+        if request.generation <= self.generation {
+            return Err("stale region generation".into());
+        }
+        if self.pending.is_some() || self.applying {
+            return Err("region transaction busy".into());
+        }
+        self.generation = request.generation;
+        self.pending = Some(request);
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        self.session = None;
+        self.pending = None;
+        self.applying = false;
+    }
+}
+
+fn validate_region(request: RegionRequest, mut mode: SensorMode) -> Result<(), String> {
+    if !(1..=3).contains(&request.mask)
+        || request.x & 3 != 0
+        || request.y & 1 != 0
+        || request
+            .x
+            .checked_add(mode.physical_width)
+            .is_none_or(|v| v > SENSOR_WIDTH)
+        || request
+            .y
+            .checked_add(mode.physical_height)
+            .is_none_or(|v| v > SENSOR_HEIGHT)
+    {
+        return Err("invalid region band or active mask".into());
+    }
+    mode.sensor_x = request.x;
+    mode.sensor_y = request.y;
+    for (index, eye) in request.eyes.into_iter().enumerate() {
+        if request.mask & (1 << index) != 0 {
+            validate_absolute_eye_rois(mode, [eye; 2], request.width, request.height)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1953,6 +2035,7 @@ impl Graph {
         eye_width: u32,
         eye_height: u32,
         context: Option<ContextStream>,
+        mask: u32,
     ) -> Result<RawEyeSet, String> {
         let started = Instant::now();
         let mut info = [0u32; 512];
@@ -2013,8 +2096,18 @@ impl Graph {
         };
 
         let extraction = validation.and_then(|()| {
-            let relative =
-                eyes.map(|(x, y)| (x.checked_sub(self.origin_x), y.checked_sub(self.origin_y)));
+            // Absent regions never reach the crop routine, including when their
+            // remembered coordinates lie outside the new physical band.
+            let relative = std::array::from_fn::<_, 2, _>(|index| {
+                if mask & (1 << index) == 0 {
+                    (Some(0), Some(0))
+                } else {
+                    (
+                        eyes[index].0.checked_sub(self.origin_x),
+                        eyes[index].1.checked_sub(self.origin_y),
+                    )
+                }
+            });
             let relative = relative
                 .map(|(x, y)| x.zip(y))
                 .into_iter()
@@ -2034,9 +2127,20 @@ impl Graph {
             let (flush_address, flush_size) = if context.is_some() {
                 (address, buffer_size)
             } else {
-                let first_row = relative.iter().map(|&(_, y)| y).min().unwrap() as usize;
-                let final_row =
-                    relative.iter().map(|&(_, y)| y + eye_height).max().unwrap() as usize;
+                let first_row = relative
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, &(_, y))| y)
+                    .min()
+                    .unwrap() as usize;
+                let final_row = relative
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, &(_, y))| y + eye_height)
+                    .max()
+                    .unwrap() as usize;
                 let first = address + first_row * source_stride;
                 let final_byte = address + final_row * source_stride;
                 let aligned_first = first & !63usize;
@@ -2065,22 +2169,30 @@ impl Graph {
 
             let crop_started = Instant::now();
             let payloads = [
-                crop_raw10_bytes(
-                    source,
-                    source_stride,
-                    relative[0].0,
-                    relative[0].1,
-                    eye_width,
-                    eye_height,
-                )?,
-                crop_raw10_bytes(
-                    source,
-                    source_stride,
-                    relative[1].0,
-                    relative[1].1,
-                    eye_width,
-                    eye_height,
-                )?,
+                if mask & 1 == 0 {
+                    Vec::new()
+                } else {
+                    crop_raw10_bytes(
+                        source,
+                        source_stride,
+                        relative[0].0,
+                        relative[0].1,
+                        eye_width,
+                        eye_height,
+                    )?
+                },
+                if mask & 2 == 0 {
+                    Vec::new()
+                } else {
+                    crop_raw10_bytes(
+                        source,
+                        source_stride,
+                        relative[1].0,
+                        relative[1].1,
+                        eye_width,
+                        eye_height,
+                    )?
+                },
             ];
             let roi_slice = crop_started.elapsed();
             Ok((payloads, context_payload, roi_slice, context_build))
@@ -2283,6 +2395,78 @@ fn apply_sensor_transition(
     }
 }
 
+// Streaming transactions deliberately exclude the rebuild fallback. Sensor
+// group hold changes only origin registers; exposure and focus stay resident.
+fn apply_stream_origin(graph: &mut Graph, x: u32, y: u32) -> Result<u32, String> {
+    let sensor = graph.sensor.as_mut().ok_or("sensor is not open")?;
+    sensor.set_origin_live(x, y)?;
+    sensor.verify_full_raw_mode(x, y)?;
+    let queued = graph.discard_queued_frames(2)?;
+    graph.discard_next_frames(LIVE_ORIGIN_DISCARD_FRAMES)?;
+    graph.origin_x = x;
+    graph.origin_y = y;
+    Ok((queued + LIVE_ORIGIN_DISCARD_FRAMES) as u32)
+}
+
+fn apply_origin_or_restore(
+    target: (u32, u32),
+    previous: (u32, u32),
+    mut apply: impl FnMut(u32, u32) -> Result<u32, String>,
+) -> Result<u32, (String, bool)> {
+    match apply(target.0, target.1) {
+        Ok(discarded) => Ok(discarded),
+        Err(error) => match apply(previous.0, previous.1) {
+            Ok(_) => Err((
+                format!("region transition failed; restored previous origin: {error}"),
+                false,
+            )),
+            Err(restore) => Err((
+                format!("region transition failed: {error}; rollback failed: {restore}"),
+                true,
+            )),
+        },
+    }
+}
+
+fn region_packet(
+    session: u64,
+    active: LiveEyeRoi,
+    mask: u32,
+    mode: SensorMode,
+    sequence: u64,
+    timestamp: u64,
+    discarded: u32,
+) -> ([u8; 64], [u8; 48]) {
+    let mut header = [0; 64];
+    header[..4].copy_from_slice(b"ORG1");
+    put_u16(&mut header, 4, 1);
+    put_u16(&mut header, 6, 64);
+    put_u32(&mut header, 12, 4);
+    put_u64(&mut header, 16, sequence);
+    put_u64(&mut header, 24, timestamp);
+    put_u32(&mut header, 32, mode.sensor_x);
+    put_u32(&mut header, 36, mode.sensor_y);
+    put_u32(&mut header, 40, mode.physical_width);
+    put_u32(&mut header, 44, mode.physical_height);
+    put_u32(&mut header, 52, 48);
+    let mut payload = [0; 48];
+    put_u64(&mut payload, 0, session);
+    put_u64(&mut payload, 8, active.generation);
+    for (offset, value) in [
+        (16, mask),
+        (20, active.eyes[0].0),
+        (24, active.eyes[0].1),
+        (28, active.eyes[1].0),
+        (32, active.eyes[1].1),
+        (36, active.eye_width),
+        (40, active.eye_height),
+        (44, discarded),
+    ] {
+        put_u32(&mut payload, offset, value);
+    }
+    (header, payload)
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("pw203_camera_service: {error}");
@@ -2309,11 +2493,13 @@ fn run() -> Result<(), String> {
     let mut base_config = config.clone();
     let mut graph = Some(Graph::open(&config)?);
     let live_eye_roi = Arc::new(Mutex::new(None::<LiveEyeRoi>));
+    let regions = Arc::new(Mutex::new(RegionControl::default()));
     let sensor_mode = Arc::new(Mutex::new(SensorMode::from_config(&config)));
     let exposure_timing = Arc::new(AtomicU32::new(ExposureTiming::from_config(&config).pack()));
     let telemetry = Arc::new(Mutex::new(CameraTelemetry::new()));
     let vcm_control = config.vcm_control.clone();
     let control_roi = Arc::clone(&live_eye_roi);
+    let control_regions = Arc::clone(&regions);
     let control_mode = Arc::clone(&sensor_mode);
     let control_telemetry = Arc::clone(&telemetry);
     let control_exposure_timing = Arc::clone(&exposure_timing);
@@ -2326,6 +2512,7 @@ fn run() -> Result<(), String> {
                 control_mode,
                 control_telemetry,
                 control_exposure_timing,
+                control_regions,
             ) {
                 eprintln!("VCM control stopped: {error}");
             }
@@ -2340,14 +2527,20 @@ fn run() -> Result<(), String> {
                 let action = match serve_client(
                     graph.as_mut().ok_or("camera graph unavailable")?,
                     stream,
-                    &base_config,
+                    &mut base_config,
                     Arc::clone(&live_eye_roi),
                     Arc::clone(&sensor_mode),
                     Arc::clone(&telemetry),
                     Arc::clone(&exposure_timing),
+                    Arc::clone(&regions),
                 ) {
                     Ok(action) => action,
                     Err(error) => {
+                        let mut state = regions.lock().map_err(|_| "region state poisoned")?;
+                        state.finish();
+                        if state.fatal {
+                            return Err(error);
+                        }
                         eprintln!("raw tile client ended: {error}");
                         continue;
                     }
@@ -2378,9 +2571,10 @@ fn run() -> Result<(), String> {
                                 if let Ok(mut roi) = live_eye_roi.lock() {
                                     *roi = None;
                                 }
-                                stream.write_all(applied.response().as_bytes()).map_err(
-                                    |error| format!("write sensor-mode response: {error}"),
-                                )?;
+                                if let Err(error) = stream.write_all(applied.response().as_bytes())
+                                {
+                                    eprintln!("sensor-mode client ended: {error}");
+                                }
                                 eprintln!(
                                     "host sensor crop applied via {transition:?}: physical={},{} {}x{} binning={}x{} output={}x{}",
                                     applied.sensor_x,
@@ -2477,12 +2671,15 @@ fn run() -> Result<(), String> {
                                         0,
                                     ),
                                 };
-                                stream
+                                if let Err(error) = stream
                                     .write_all(&header)
                                     .and_then(|()| stream.write_all(&payload))
-                                    .map_err(|error| {
-                                        format!("write coarse sensor thumbnail: {error}")
-                                    })?;
+                                {
+                                    // The graph has already returned to the live fine mode.
+                                    // A peer disappearing while its one-shot response is in
+                                    // flight is a connection failure, not a camera failure.
+                                    eprintln!("coarse sensor thumbnail client ended: {error}");
+                                }
                                 eprintln!(
                                     "full-sensor 4x4 one-shot seq={sequence} sensor-scale={}x format={} output={}x{} switch={} us capture={} us reduction={} us fine-restore={} us",
                                     if sensor_scaled { 2 } else { 1 },
@@ -2509,9 +2706,11 @@ fn run() -> Result<(), String> {
                                         packet_header(-1, sequence, 0, 0, 0, 0, 0, 0, 0, 0)
                                     }
                                 };
-                                stream
-                                    .write_all(&header)
-                                    .map_err(|write_error| write_error.to_string())?;
+                                if let Err(write_error) = stream.write_all(&header) {
+                                    eprintln!(
+                                        "coarse sensor thumbnail error client ended: {write_error}"
+                                    );
+                                }
                             }
                         }
                     }
@@ -2561,6 +2760,7 @@ fn serve_vcm_control(
     sensor_mode: Arc<Mutex<SensorMode>>,
     telemetry: Arc<Mutex<CameraTelemetry>>,
     exposure_timing: Arc<AtomicU32>,
+    regions: Arc<Mutex<RegionControl>>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(address)
         .map_err(|error| format!("bind VCM control {address}: {error}"))?;
@@ -2597,7 +2797,8 @@ fn serve_vcm_control(
         let mut reader = BufReader::new(reader_stream);
         loop {
             let mut line = String::new();
-            let read = match reader.read_line(&mut line) {
+            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            let read = match Read::by_ref(&mut reader).take(513).read_line(&mut line) {
                 Ok(read) => read,
                 Err(error) => {
                     eprintln!("VCM client read ended: {error}");
@@ -2607,9 +2808,19 @@ fn serve_vcm_control(
             if read == 0 {
                 break;
             }
+            if read > 512 || !line.ends_with('\n') {
+                stream
+                    .write_all(b"ERR control line too long or incomplete\n")
+                    .ok();
+                break;
+            }
             let command_started = Instant::now();
             let current_mode = *sensor_mode.lock().map_err(|_| "sensor mode poisoned")?;
-            if current_mode != last_mode {
+            // A live origin change does not change integration timing.
+            if current_mode.binning != last_mode.binning
+                || current_mode.physical_width != last_mode.physical_width
+                || current_mode.physical_height != last_mode.physical_height
+            {
                 last_mode = current_mode;
                 frame_length = if last_mode.binning == 1 {
                     FINE_FRAME_LENGTH
@@ -2641,6 +2852,15 @@ fn serve_vcm_control(
                 256
             };
             let fields = line.split_whitespace().collect::<Vec<_>>();
+            // Serialize sensor group-hold writes with region transactions.
+            let _exposure_guard = if fields
+                .first()
+                .is_some_and(|f| f.eq_ignore_ascii_case("EXPOSURE"))
+            {
+                Some(regions.lock().map_err(|_| "region state poisoned")?)
+            } else {
+                None
+            };
             let acquisition_mutation = current_mode.binning != 1
                 && match fields.as_slice() {
                     [focus, action, ..]
@@ -2657,11 +2877,38 @@ fn serve_vcm_control(
                     }
                     _ => false,
                 };
-            let response = if acquisition_mutation {
+            let legacy_roi_during_regions = fields
+                .first()
+                .is_some_and(|f| f.eq_ignore_ascii_case("ROI"))
+                && regions
+                    .lock()
+                    .map_err(|_| "region state poisoned")?
+                    .session
+                    .is_some();
+            let response = if legacy_roi_during_regions {
+                "ERR use REGION SET during region streaming\n".to_string()
+            } else if acquisition_mutation {
                 "ERR focus and eye-ROI changes are disabled in binned acquisition mode\n"
                     .to_string()
             } else {
                 match fields.as_slice() {
+                ["REGION", "SET", "1", session, generation, x, y, mask, lx, ly, rx, ry, width, height] => {
+                    let result = (|| -> Result<String, String> {
+                        let request = RegionRequest {
+                            session: parse(session, "session")?,
+                            generation: parse(generation, "generation")?,
+                            x: parse(x, "band x")?, y: parse(y, "band y")?,
+                            mask: parse(mask, "active mask")?,
+                            eyes: [(parse(lx, "left x")?, parse(ly, "left y")?),
+                                   (parse(rx, "right x")?, parse(ry, "right y")?)],
+                            width: parse(width, "eye width")?, height: parse(height, "eye height")?,
+                        };
+                        validate_region(request, current_mode)?;
+                        regions.lock().map_err(|_| "region state poisoned")?.queue(request)?;
+                        Ok(format!("OK REGION QUEUED {} {}\n", request.session, request.generation))
+                    })();
+                    result.unwrap_or_else(|error| format!("ERR {error}\n"))
+                }
                 [command] if command.eq_ignore_ascii_case("PING") => "OK VCM\n".to_string(),
                 [focus, get]
                     if focus.eq_ignore_ascii_case("FOCUS") && get.eq_ignore_ascii_case("GET") =>
@@ -2858,11 +3105,12 @@ fn serve_vcm_control(
 fn serve_client(
     graph: &mut Graph,
     mut stream: TcpStream,
-    config: &Config,
+    config: &mut Config,
     live_eye_roi: Arc<Mutex<Option<LiveEyeRoi>>>,
     sensor_mode: Arc<Mutex<SensorMode>>,
     telemetry: Arc<Mutex<CameraTelemetry>>,
     exposure_timing: Arc<AtomicU32>,
+    regions: Arc<Mutex<RegionControl>>,
 ) -> Result<ClientAction, String> {
     let peer = stream.peer_addr().ok();
     stream
@@ -2892,6 +3140,12 @@ fn serve_client(
             stream
                 .write_all(format!("OK CUSTOM_CAMERA {PROTOCOL_VERSION}\n").as_bytes())
                 .map_err(|error| error.to_string())?;
+            continue;
+        }
+        if fields.as_slice() == ["REGION_CAPS"] {
+            stream
+                .write_all(b"OK REGION_CAPS 1\n")
+                .map_err(|e| e.to_string())?;
             continue;
         }
         if fields.len() == 2
@@ -3146,13 +3400,45 @@ fn serve_client(
                 .map_err(|error| error.to_string())?;
             continue;
         }
-        if fields[0].eq_ignore_ascii_case("STREAM_EYES") && matches!(fields.len(), 8 | 9 | 12) {
+        let region_stream = fields[0] == "STREAM_REGIONS" && fields.len() == 15 && fields[1] == "1";
+        if region_stream
+            || (fields[0].eq_ignore_ascii_case("STREAM_EYES") && matches!(fields.len(), 8 | 9 | 12))
+        {
             if config.sensor_binning != 1 {
                 stream
                     .write_all(b"ERR eye streaming requires 1x1 sensor readout\n")
                     .map_err(|error| error.to_string())?;
                 continue;
             }
+            let region_session = if region_stream {
+                Some(parse::<u64>(fields[2], "session")?)
+            } else {
+                None
+            };
+            let mask = if region_stream {
+                parse::<u32>(fields[4], "active mask")?
+            } else {
+                3
+            };
+            let legacy_fields = if region_stream {
+                vec![
+                    "STREAM_EYES",
+                    fields[3],
+                    fields[5],
+                    fields[6],
+                    fields[7],
+                    fields[8],
+                    fields[9],
+                    fields[10],
+                    fields[11],
+                    fields[12],
+                    fields[13],
+                    fields[14],
+                ]
+            } else {
+                fields.clone()
+            };
+            let fields = &legacy_fields;
             let sequence = parse::<u64>(fields[1], "sequence")?;
             let left_x = parse::<u32>(fields[2], "absolute left x")?;
             let left_y = parse::<u32>(fields[3], "absolute left y")?;
@@ -3174,12 +3460,28 @@ fn serve_client(
                 None
             };
             let eyes = [(left_x, left_y), (right_x, right_y)];
-            validate_absolute_eye_rois(
+            validate_region(
+                RegionRequest {
+                    session: region_session.unwrap_or(0),
+                    generation: 0,
+                    x: config.initial_x,
+                    y: config.initial_y,
+                    mask,
+                    eyes,
+                    width: eye_width,
+                    height: eye_height,
+                },
                 SensorMode::from_config(config),
-                eyes,
-                eye_width,
-                eye_height,
             )?;
+            if let Some(session) = region_session {
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .map_err(|e| e.to_string())?;
+                regions
+                    .lock()
+                    .map_err(|_| "region state poisoned")?
+                    .begin(session)?;
+            }
             {
                 let mut state = live_eye_roi.lock().map_err(|_| "ROI state poisoned")?;
                 let generation = state.map(|current| current.generation + 1).unwrap_or(1);
@@ -3190,7 +3492,7 @@ fn serve_client(
                     generation,
                 });
             }
-            stream_eye_rois(
+            let result = stream_eye_rois(
                 graph,
                 &mut stream,
                 config,
@@ -3203,7 +3505,16 @@ fn serve_client(
                 live_eye_roi,
                 telemetry,
                 exposure_timing,
-            )?;
+                Arc::clone(&sensor_mode),
+                Arc::clone(&regions),
+                region_session,
+                mask,
+            );
+            regions
+                .lock()
+                .map_err(|_| "region state poisoned")?
+                .finish();
+            result?;
             break;
         }
         if !fields[0].eq_ignore_ascii_case("CAPTURE") || !(4..=5).contains(&fields.len()) {
@@ -3274,7 +3585,7 @@ fn serve_client(
 fn stream_eye_rois(
     graph: &mut Graph,
     stream: &mut TcpStream,
-    config: &Config,
+    config: &mut Config,
     mut sequence: u64,
     eyes: [(u32, u32); 2],
     eye_width: u32,
@@ -3284,9 +3595,12 @@ fn stream_eye_rois(
     live_eye_roi: Arc<Mutex<Option<LiveEyeRoi>>>,
     telemetry: Arc<Mutex<CameraTelemetry>>,
     exposure_timing: Arc<AtomicU32>,
+    sensor_mode: Arc<Mutex<SensorMode>>,
+    regions: Arc<Mutex<RegionControl>>,
+    region_session: Option<u64>,
+    mut mask: u32,
 ) -> Result<(), String> {
-    let mode = SensorMode::from_config(config);
-    validate_absolute_eye_rois(mode, eyes, eye_width, eye_height)?;
+    let mut mode = SensorMode::from_config(config);
     graph
         .sensor
         .as_mut()
@@ -3300,12 +3614,16 @@ fn stream_eye_rois(
         eyes,
         eye_width,
         eye_height,
-        generation: live_eye_roi
-            .lock()
-            .ok()
-            .and_then(|state| *state)
-            .map(|state| state.generation)
-            .unwrap_or(0),
+        generation: if region_session.is_some() {
+            0
+        } else {
+            live_eye_roi
+                .lock()
+                .ok()
+                .and_then(|state| *state)
+                .map(|state| state.generation)
+                .unwrap_or(0)
+        },
     };
     if let Ok(mut telemetry) = telemetry.lock() {
         telemetry.reset(Instant::now());
@@ -3334,14 +3652,55 @@ fn stream_eye_rois(
         context_description,
     );
     while frames == 0 || sent < frames {
+        let mut discarded = 0u32;
+        if region_session.is_some() {
+            let mut state = regions.lock().map_err(|_| "region state poisoned")?;
+            if let Some(request) = state.pending.take() {
+                state.applying = true;
+                validate_region(request, mode)?;
+                if request.x != config.initial_x || request.y != config.initial_y {
+                    let apply = apply_origin_or_restore(
+                        (request.x, request.y),
+                        (config.initial_x, config.initial_y),
+                        |x, y| apply_stream_origin(graph, x, y),
+                    );
+                    match apply {
+                        Ok(count) => discarded = count,
+                        Err((error, fatal)) => {
+                            // Never rebuild silently: that could reset exposure or
+                            // relabel frames from an unknown sensor state.
+                            state.fatal = fatal;
+                            return Err(error);
+                        }
+                    }
+                    config.initial_x = request.x;
+                    config.initial_y = request.y;
+                    mode = SensorMode::from_config(config);
+                    *sensor_mode.lock().map_err(|_| "sensor mode poisoned")? = mode;
+                    completed_sets.clear();
+                    last_frame_ready = None;
+                }
+                active = LiveEyeRoi {
+                    eyes: request.eyes,
+                    eye_width: request.width,
+                    eye_height: request.height,
+                    generation: request.generation,
+                };
+                mask = request.mask;
+                state.applying = false;
+                sequence = sequence
+                    .checked_add(u64::from(discarded))
+                    .ok_or("region source sequence overflow")?;
+            }
+        }
         let requested = live_eye_roi
             .lock()
             .map_err(|_| "ROI state poisoned")?
             .as_ref()
             .copied();
-        if let Some(requested) =
-            requested.filter(|requested| requested.generation != active.generation)
-        {
+        if let Some(requested) = requested.filter(|requested| {
+            region_session.is_none() && requested.generation != active.generation
+        }) {
             validate_absolute_eye_rois(
                 mode,
                 requested.eyes,
@@ -3364,6 +3723,7 @@ fn stream_eye_rois(
             active.eye_width,
             active.eye_height,
             active_context,
+            mask,
         )?;
         let frame_ready = Instant::now();
         record_camera_timing(&telemetry, CAMERA_STAGE_SENSOR_ACQUIRE, frame.sensor_wait);
@@ -3380,6 +3740,21 @@ fn stream_eye_rois(
         }
         last_frame_ready = Some(frame_ready);
         let timestamp_ns = frame.timestamp_ns;
+        if let Some(session) = region_session {
+            let (header, payload) = region_packet(
+                session,
+                active,
+                mask,
+                mode,
+                sequence,
+                timestamp_ns,
+                discarded,
+            );
+            stream
+                .write_all(&header)
+                .and_then(|()| stream.write_all(&payload))
+                .map_err(|e| format!("write applied region metadata: {e}"))?;
+        }
         if let (Some(context), Some(payload)) = (active_context, frame.context.as_ref()) {
             let header = thumbnail_packet_header(
                 0,
@@ -3406,6 +3781,9 @@ fn stream_eye_rois(
         for (index, (&(absolute_x, absolute_y), payload)) in
             active.eyes.iter().zip(frame.payloads.iter()).enumerate()
         {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
             let eye_id = index as u32 + 1;
             let header = eye_packet_header(
                 eye_id,
@@ -3430,7 +3808,7 @@ fn stream_eye_rois(
             );
         }
         sent = sent.wrapping_add(1);
-        sequence = sequence.wrapping_add(1);
+        sequence = sequence.checked_add(1).ok_or("source sequence overflow")?;
         let completed = Instant::now();
         completed_sets.push_back(completed);
         let frame_length = usize::from(
@@ -4464,6 +4842,177 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_region() -> RegionRequest {
+        RegionRequest {
+            session: 10,
+            generation: 1,
+            x: 0,
+            y: 2000,
+            mask: 1,
+            eyes: [(400, 2100), (u32::MAX, u32::MAX)],
+            width: 640,
+            height: 192,
+        }
+    }
+
+    #[test]
+    fn region_failed_transition_restores_or_marks_service_fatal() {
+        let mut calls = Vec::new();
+        let failed = apply_origin_or_restore((0, 2400), (0, 2000), |x, y| {
+            calls.push((x, y));
+            if y == 2400 {
+                Err("injected attestation failure".into())
+            } else {
+                Ok(4)
+            }
+        })
+        .unwrap_err();
+        assert!(!failed.1);
+        assert_eq!(calls, [(0, 2400), (0, 2000)]);
+        let failed = apply_origin_or_restore((0, 2400), (0, 2000), |_, _| {
+            Err("injected I2C failure".into())
+        })
+        .unwrap_err();
+        assert!(failed.1);
+        let mut calls = 0;
+        assert_eq!(
+            apply_origin_or_restore((0, 2400), (0, 2000), |_, _| {
+                calls += 1;
+                Ok(3)
+            })
+            .unwrap(),
+            3
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn region_transactions_reject_stale_busy_and_retired_sessions() {
+        let mut state = RegionControl::default();
+        let request = test_region();
+        assert!(state.queue(request).is_err());
+        state.begin(10).unwrap();
+        state.queue(request).unwrap();
+        assert!(state
+            .queue(RegionRequest {
+                generation: 2,
+                ..request
+            })
+            .is_err());
+        state.pending.take();
+        state.applying = true;
+        assert!(state
+            .queue(RegionRequest {
+                generation: 2,
+                ..request
+            })
+            .is_err());
+        state.applying = false;
+        assert!(state.queue(request).is_err());
+        state
+            .queue(RegionRequest {
+                generation: 2,
+                ..request
+            })
+            .unwrap();
+        state.finish();
+        assert!(state
+            .queue(RegionRequest {
+                generation: 3,
+                ..request
+            })
+            .is_err());
+        assert!(state.begin(10).is_err());
+        state.begin(11).unwrap();
+        assert!(state
+            .queue(RegionRequest {
+                generation: 3,
+                ..request
+            })
+            .is_err());
+        state
+            .queue(RegionRequest {
+                session: 11,
+                ..request
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn region_eviction_validates_only_present_eye_and_new_band() {
+        let mode = SensorMode {
+            sensor_x: 0,
+            sensor_y: 2200,
+            physical_width: 8000,
+            physical_height: 384,
+            binning: 1,
+            output_width: 8000,
+            output_height: 384,
+        };
+        let request = test_region();
+        validate_region(request, mode).unwrap();
+        assert!(validate_region(RegionRequest { mask: 3, ..request }, mode).is_err());
+        assert!(validate_region(RegionRequest { mask: 0, ..request }, mode).is_err());
+        assert!(validate_region(RegionRequest { y: 6000, ..request }, mode).is_err());
+        assert!(validate_region(
+            RegionRequest {
+                x: u32::MAX - 3,
+                ..request
+            },
+            mode
+        )
+        .is_err());
+        assert!(validate_region(RegionRequest { y: 2101, ..request }, mode).is_err());
+        assert!(validate_region(
+            RegionRequest {
+                width: 642,
+                ..request
+            },
+            mode
+        )
+        .is_err());
+        validate_region(
+            RegionRequest {
+                mask: 2,
+                eyes: [request.eyes[1], request.eyes[0]],
+                ..request
+            },
+            mode,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn region_metadata_binds_membership_and_generation_to_source_set() {
+        let request = test_region();
+        let mode = SensorMode {
+            sensor_x: 0,
+            sensor_y: 2000,
+            physical_width: 8000,
+            physical_height: 384,
+            binning: 1,
+            output_width: 8000,
+            output_height: 384,
+        };
+        let roi = LiveEyeRoi {
+            eyes: request.eyes,
+            eye_width: request.width,
+            eye_height: request.height,
+            generation: 9,
+        };
+        let (header, payload) = region_packet(10, roi, 1, mode, 123, 456, 4);
+        assert_eq!(&header[..4], b"ORG1");
+        assert_eq!(read_u32(&header, 52), 48);
+        assert_eq!(u64::from_le_bytes(header[16..24].try_into().unwrap()), 123);
+        assert_eq!(u64::from_le_bytes(header[24..32].try_into().unwrap()), 456);
+        assert_eq!(u64::from_le_bytes(payload[0..8].try_into().unwrap()), 10);
+        assert_eq!(u64::from_le_bytes(payload[8..16].try_into().unwrap()), 9);
+        assert_eq!(read_u32(&payload, 16), 1);
+        assert_eq!(read_u32(&payload, 28), u32::MAX);
+        assert_eq!(read_u32(&payload, 44), 4);
+        assert_eq!(read_u32(&header, 36), 2000);
+    }
 
     #[test]
     fn timing_histogram_reports_bucketed_quantiles_max_and_jitter() {

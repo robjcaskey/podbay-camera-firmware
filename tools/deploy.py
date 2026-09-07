@@ -18,6 +18,8 @@ service. A power cycle restores the firmware boot path.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -38,10 +40,22 @@ TARGET = "armv7-unknown-linux-gnueabihf"
 PROTOCOL_RESPONSE = b"OK CUSTOM_CAMERA 26\n"
 STOCK_MODULE_PATH = "/lib/modules/5.10.61/extra/remo_sensor_imx582.ko"
 DEFAULT_KNOWN_HOSTS = Path("/tmp/podbay-pw203-known-hosts")
+CACHE_SCHEMA = "podbay-pw203-artifact-cache-v1"
 WARM_PROVIDER_CANONICAL_SHA256 = (
     "e21e2015889d34939ff33895524c8260d9c77d83821bf27a218dadf3452c663a"
 )
 WARM_PROVIDER_VARIANTS = frozenset({"pw203-two-resolution-2024-08"})
+
+
+def default_artifact_cache() -> Path:
+    configured = os.environ.get("PODBAY_ARTIFACT_CACHE")
+    if configured:
+        return Path(configured)
+    bulk = Path("/mnt/bulk_data")
+    if bulk.is_dir() and os.access(bulk, os.W_OK):
+        return bulk / "podbay-build" / "artifact-cache"
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return cache_home / "podbay-camera-firmware" / "artifacts"
 
 
 @dataclass(frozen=True)
@@ -93,6 +107,234 @@ def sha256(path: Path) -> str:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def build_source_files() -> list[Path]:
+    files: set[Path] = set()
+    service = REPOSITORY / "camera-service"
+    for path in service.rglob("*"):
+        if path.is_file() and "target" not in path.relative_to(service).parts:
+            files.add(path)
+    for directory in (
+        REPOSITORY / "sensor-provider" / "warm-provider",
+    ):
+        files.update(path for path in directory.rglob("*") if path.is_file())
+    for relative in (
+        "tools/build_warm_sensor_provider.py",
+        "tools/build_kernel_canary.py",
+        "tools/pw203-zigcc.sh",
+    ):
+        files.add(REPOSITORY / relative)
+    return sorted(files)
+
+
+def command_identity(command: list[str]) -> str:
+    try:
+        return subprocess.run(
+            command,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"could not identify build tool {command[0]}: {error}") from error
+
+
+def artifact_build_inputs(
+    inputs: dict[str, Path], variant: FirmwareVariant, kernel_build: Path
+) -> dict[str, object]:
+    kernel_build = kernel_build.expanduser().resolve()
+    config = kernel_build / ".config"
+    autoconf = kernel_build / "include" / "generated" / "autoconf.h"
+    if not config.is_file() or not autoconf.is_file():
+        raise RuntimeError(f"kernel build is not configured/prepared: {kernel_build}")
+    kernel_commit = command_identity(
+        ["git", "-C", str(kernel_build), "rev-parse", "HEAD"]
+    )
+    kernel_status = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(kernel_build),
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=no",
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        text=True,
+    ).stdout.splitlines()
+    unexpected_kernel_changes = [
+        line
+        for line in kernel_status
+        if line != " M drivers/sstar/include/ms_version.h"
+    ]
+    if unexpected_kernel_changes:
+        raise RuntimeError(
+            "kernel build has unreviewed tracked source changes: "
+            + ", ".join(unexpected_kernel_changes)
+        )
+    ms_version = kernel_build / "drivers" / "sstar" / "include" / "ms_version.h"
+    if not ms_version.is_file():
+        raise RuntimeError(f"kernel build is missing generated version metadata: {ms_version}")
+    zig = os.environ.get("ZIG", "zig")
+    source_hashes = {
+        str(path.relative_to(REPOSITORY)): sha256(path)
+        for path in build_source_files()
+    }
+    camera_hashes = {
+        remote: sha256(inputs[remote]) for remote in sorted(inputs)
+    }
+    return {
+        "schema": "podbay-pw203-build-inputs-v1",
+        "target": TARGET,
+        "firmware_variant": variant.name,
+        "camera_inputs": camera_hashes,
+        "source_files": source_hashes,
+        "kernel": {
+            "commit": kernel_commit,
+            "config_sha256": sha256(config),
+            "autoconf_sha256": sha256(autoconf),
+            "ms_version_sha256": sha256(ms_version),
+        },
+        "toolchain": {
+            "rustc": command_identity(["rustc", "--version", "--verbose"]),
+            "cargo": command_identity(["cargo", "--version", "--verbose"]),
+            "zig": command_identity([zig, "version"]),
+            "arm_gcc": command_identity(
+                ["arm-linux-gnueabihf-gcc", "--version"]
+            ),
+            "arm_strip": command_identity(
+                ["arm-linux-gnueabihf-strip", "--version"]
+            ),
+            "arm_objcopy": command_identity(
+                ["arm-linux-gnueabihf-objcopy", "--version"]
+            ),
+        },
+    }
+
+
+def artifact_cache_key(build_inputs: dict[str, object]) -> str:
+    encoded = json.dumps(
+        build_inputs, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def resolved_cache_root(path: Path) -> Path:
+    resolved = path.expanduser().resolve()
+    if resolved == REPOSITORY or REPOSITORY in resolved.parents:
+        raise RuntimeError("refusing to place generated artifacts inside the source repository")
+    resolved.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return resolved
+
+
+@contextlib.contextmanager
+def artifact_cache_lock(cache_root: Path, key: str):
+    lock_path = cache_root / f".{key}.lock"
+    with lock_path.open("a+") as lock:
+        os.chmod(lock_path, 0o600)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def canonical_module_sha256(module: Path, directory: Path) -> str:
+    canonical = directory / "podbay_imx582_warm.canonical.ko"
+    without_build_id = directory / "podbay_imx582_warm.no-build-id.ko"
+    shutil.copyfile(module, canonical)
+    try:
+        run(["arm-linux-gnueabihf-strip", "--strip-debug", str(canonical)])
+        run(
+            [
+                "arm-linux-gnueabihf-objcopy",
+                "--remove-section=.note.gnu.build-id",
+                str(canonical),
+                str(without_build_id),
+            ]
+        )
+        return sha256(without_build_id)
+    finally:
+        canonical.unlink(missing_ok=True)
+        without_build_id.unlink(missing_ok=True)
+
+
+def load_cached_artifacts(
+    cache_root: Path,
+    key: str,
+    build_inputs: dict[str, object],
+    directory: Path,
+) -> tuple[Path, Path] | None:
+    entry = cache_root / key
+    manifest_path = entry / "manifest.json"
+    service_cache = entry / "pw203-camera-service"
+    module_cache = entry / "pw203-sensor.ko"
+    try:
+        manifest = json.loads(manifest_path.read_text())
+        if manifest.get("schema") != CACHE_SCHEMA:
+            raise ValueError("schema mismatch")
+        if manifest.get("cache_key") != key:
+            raise ValueError("cache-key mismatch")
+        if manifest.get("build_inputs") != build_inputs:
+            raise ValueError("build-input mismatch")
+        if sha256(service_cache) != manifest.get("service_sha256"):
+            raise ValueError("service checksum mismatch")
+        if sha256(module_cache) != manifest.get("sensor_module_sha256"):
+            raise ValueError("sensor-module checksum mismatch")
+        if canonical_module_sha256(module_cache, directory) != WARM_PROVIDER_CANONICAL_SHA256:
+            raise ValueError("sensor-module canonical checksum mismatch")
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        if entry.exists():
+            print(f"artifact cache miss ({key[:12]}): {error}")
+        return None
+    service = directory / "pw203-camera-service"
+    module = directory / "podbay_imx582_warm.ko"
+    shutil.copyfile(service_cache, service)
+    shutil.copyfile(module_cache, module)
+    service.chmod(0o700)
+    print(f"artifact cache hit: {entry}")
+    return service, module
+
+
+def replace_cache_file(source: Path, destination: Path, mode: int) -> None:
+    with tempfile.NamedTemporaryFile(
+        dir=destination.parent, prefix=f".{destination.name}.", delete=False
+    ) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        shutil.copyfile(source, temporary_path)
+        temporary_path.chmod(mode)
+        os.replace(temporary_path, destination)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def store_cached_artifacts(
+    cache_root: Path,
+    key: str,
+    build_inputs: dict[str, object],
+    service: Path,
+    module: Path,
+) -> None:
+    entry = cache_root / key
+    entry.mkdir(mode=0o700, exist_ok=True)
+    service_cache = entry / "pw203-camera-service"
+    module_cache = entry / "pw203-sensor.ko"
+    replace_cache_file(service, service_cache, 0o700)
+    replace_cache_file(module, module_cache, 0o600)
+    manifest = {
+        "schema": CACHE_SCHEMA,
+        "cache_key": key,
+        "build_inputs": build_inputs,
+        "service_sha256": sha256(service_cache),
+        "sensor_module_sha256": sha256(module_cache),
+        "sensor_module_canonical_sha256": WARM_PROVIDER_CANONICAL_SHA256,
+    }
+    manifest_stage = entry / ".manifest.json.next"
+    manifest_stage.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    manifest_stage.chmod(0o600)
+    os.replace(manifest_stage, entry / "manifest.json")
+    print(f"artifact cache stored: {entry}")
 
 
 def run(command: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -273,27 +515,13 @@ def build_warm_sensor_module(
             str(result),
         ]
     )
-    canonical = directory / "podbay_imx582_warm.canonical.ko"
-    shutil.copyfile(result, canonical)
-    run(["arm-linux-gnueabihf-strip", "--strip-debug", str(canonical)])
-    without_build_id = directory / "podbay_imx582_warm.no-build-id.ko"
-    run(
-        [
-            "arm-linux-gnueabihf-objcopy",
-            "--remove-section=.note.gnu.build-id",
-            str(canonical),
-            str(without_build_id),
-        ]
-    )
-    canonical_digest = sha256(without_build_id)
+    canonical_digest = canonical_module_sha256(result, directory)
     if canonical_digest != WARM_PROVIDER_CANONICAL_SHA256:
         raise RuntimeError(
             "source-warm module failed its canonical reproducible checksum: "
             f"{canonical_digest} != {WARM_PROVIDER_CANONICAL_SHA256}"
         )
     print(f"source-warm canonical sha256: {canonical_digest}")
-    canonical.unlink()
-    without_build_id.unlink()
     return result
 
 
@@ -524,6 +752,23 @@ def add_build_arguments(parser: argparse.ArgumentParser) -> None:
         required=True,
         help="configured reviewed Infinity6C kernel tree required by the source provider",
     )
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument(
+        "--artifact-cache",
+        type=Path,
+        default=default_artifact_cache(),
+        help=(
+            "verified generated-artifact cache outside the source repository "
+            "(default: %(default)s)"
+        ),
+    )
+    cache.add_argument(
+        "--no-artifact-cache",
+        action="store_const",
+        const=None,
+        dest="artifact_cache",
+        help="force a clean generated-artifact rebuild",
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -562,9 +807,30 @@ def main() -> int:
         inputs = fetch_camera_inputs(ssh, directory)
         identity = read_camera_identity(args, ssh)
         variant = identify_variant(inputs, identity)
-        service = build_service(inputs, directory)
         provider = SOURCE_WARM_PROVIDER
-        module = build_warm_sensor_module(args.kernel_build, directory, variant)
+        build_inputs = artifact_build_inputs(inputs, variant, args.kernel_build)
+        cache_key = artifact_cache_key(build_inputs)
+        artifacts: tuple[Path, Path] | None = None
+        if args.artifact_cache is not None:
+            cache_root = resolved_cache_root(args.artifact_cache)
+            with artifact_cache_lock(cache_root, cache_key):
+                artifacts = load_cached_artifacts(
+                    cache_root, cache_key, build_inputs, directory
+                )
+                if artifacts is None:
+                    service = build_service(inputs, directory)
+                    module = build_warm_sensor_module(
+                        args.kernel_build, directory, variant
+                    )
+                    store_cached_artifacts(
+                        cache_root, cache_key, build_inputs, service, module
+                    )
+                    artifacts = service, module
+        else:
+            service = build_service(inputs, directory)
+            module = build_warm_sensor_module(args.kernel_build, directory, variant)
+            artifacts = service, module
+        service, module = artifacts
         if args.action == "build":
             copy_artifacts(service, module, args.output_dir, variant, provider)
         else:

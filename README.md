@@ -53,9 +53,18 @@ requires an owned PW203 already reachable over SSH. Its `build` action is
 read-only with respect to the camera and refuses to put generated artifacts
 inside this repository:
 
+Prepare the pinned public Infinity6C kernel tree once. The command verifies the
+exact upstream commit, applies Podbay's small configuration fragment, and keeps
+the prepared tree outside Git. Subsequent runs validate a content marker and
+normally return immediately:
+
+```bash
+kernel_build="$(tools/prepare_infinity6c_kernel.sh)"
+```
+
 ```bash
 python3 tools/deploy.py --key ~/.ssh/id_ed25519 build \
-  --kernel-build /path/to/configured/infinity6c-linux \
+  --kernel-build "$kernel_build" \
   --output-dir /tmp/podbay-source-build
 ```
 
@@ -66,9 +75,19 @@ therefore requires `--accept-camera-changes`.
 
 ```bash
 python3 tools/deploy.py --key ~/.ssh/id_ed25519 deploy \
-  --kernel-build /path/to/configured/infinity6c-linux \
+  --kernel-build "$kernel_build" \
   --accept-camera-changes
 ```
+
+Generated service and provider artifacts are cached outside the repository by
+a SHA-256 key covering the verified camera inputs, build-relevant Podbay source,
+kernel commit/configuration, and toolchain identities. On this workstation the
+default is `/mnt/bulk_data/podbay-build/artifact-cache`; elsewhere it is the
+user cache directory. Every hit rechecks the artifact checksums and the
+provider's canonical checksum. Set `PODBAY_ARTIFACT_CACHE` or pass
+`--artifact-cache` to choose another location, or pass `--no-artifact-cache` to
+force a rebuild. No camera library, stock module, or generated artifact is put
+in this repository.
 
 The source path rechecks the exact firmware identity and immutable input
 hashes, builds through the kernel layout/import gates, requires the firmware

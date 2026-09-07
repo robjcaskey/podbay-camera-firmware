@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "deploy.py"
@@ -39,6 +41,72 @@ class DeployProviderTests(unittest.TestCase):
             ]
         )
         self.assertEqual(args.kernel_build, Path("/tmp/kernel"))
+        self.assertIsNotNone(args.artifact_cache)
+
+    def test_artifact_cache_can_be_disabled_explicitly(self) -> None:
+        args = DEPLOY.parse_args(
+            [
+                "deploy",
+                "--accept-camera-changes",
+                "--kernel-build",
+                "/tmp/kernel",
+                "--no-artifact-cache",
+            ]
+        )
+        self.assertIsNone(args.artifact_cache)
+
+    def test_artifact_cache_key_is_content_addressed(self) -> None:
+        first = {"schema": "test", "source": {"a": "1", "b": "2"}}
+        reordered = {"source": {"b": "2", "a": "1"}, "schema": "test"}
+        changed = {"schema": "test", "source": {"a": "1", "b": "3"}}
+        self.assertEqual(
+            DEPLOY.artifact_cache_key(first),
+            DEPLOY.artifact_cache_key(reordered),
+        )
+        self.assertNotEqual(
+            DEPLOY.artifact_cache_key(first),
+            DEPLOY.artifact_cache_key(changed),
+        )
+
+    def test_artifact_cache_refuses_the_source_repository(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "inside the source repository"):
+            DEPLOY.resolved_cache_root(DEPLOY.REPOSITORY / "generated")
+
+    def test_artifact_cache_round_trip_and_corruption_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            destination = root / "destination"
+            source.mkdir()
+            destination.mkdir()
+            service = source / "service"
+            module = source / "module.ko"
+            service.write_bytes(b"source-authored-service")
+            module.write_bytes(b"source-authored-module")
+            build_inputs = {"schema": "test", "source": {"a": "1"}}
+            key = DEPLOY.artifact_cache_key(build_inputs)
+            cache = DEPLOY.resolved_cache_root(root / "cache")
+            DEPLOY.store_cached_artifacts(
+                cache, key, build_inputs, service, module
+            )
+            with mock.patch.object(
+                DEPLOY,
+                "canonical_module_sha256",
+                return_value=DEPLOY.WARM_PROVIDER_CANONICAL_SHA256,
+            ):
+                loaded = DEPLOY.load_cached_artifacts(
+                    cache, key, build_inputs, destination
+                )
+                self.assertIsNotNone(loaded)
+                assert loaded is not None
+                self.assertEqual(loaded[0].read_bytes(), service.read_bytes())
+                self.assertEqual(loaded[1].read_bytes(), module.read_bytes())
+                (cache / key / "pw203-sensor.ko").write_bytes(b"corrupt")
+                self.assertIsNone(
+                    DEPLOY.load_cached_artifacts(
+                        cache, key, build_inputs, destination
+                    )
+                )
 
     def test_source_handoff_is_parameter_free_and_fail_closed(self) -> None:
         variant = DEPLOY.FIRMWARE_VARIANTS[0]
