@@ -192,8 +192,12 @@ pub fn header_bytes(v1: &[u8], meta: Option<&FrameMeta>) -> Vec<u8> {
     }
 }
 
-pub fn cfa_phase(sensor_x: u32, sensor_y: u32) -> u16 {
-    ((sensor_x % 4) | ((sensor_y % 4) << 8)) as u16
+/// CFA phase of a packet's first pixel: the mosaic restarts at the read-out
+/// window origin, so the phase is the offset from that origin modulo the 4x4
+/// quad-Bayer period (low byte x, high byte y). Measured: a band read from
+/// y = 3250 starts on red rows, as does one read from y = 2880.
+pub fn cfa_phase(sensor_x: u32, sensor_y: u32, window_x: u32, window_y: u32) -> u16 {
+    ((sensor_x.wrapping_sub(window_x) % 4) | ((sensor_y.wrapping_sub(window_y) % 4) << 8)) as u16
 }
 
 pub fn readout_mode(binning: u32, scale: u32, resolution: u8) -> u32 {
@@ -367,7 +371,7 @@ mod tests {
             focus_target: 515,
             focus_counter: 3 | FOCUS_SETTLED_BIT,
             black_level: 64,
-            cfa_phase: cfa_phase(2001, 2715),
+            cfa_phase: cfa_phase(2001, 2715, 0, 2712),
             region_generation: 9,
             readout_mode: readout_mode(1, 1, 0),
             correction_state: 0x7,
@@ -381,6 +385,9 @@ mod tests {
         assert!(h[0x78..].iter().all(|b| *b == 0));
         assert_eq!(FrameMeta::decode(&h), meta);
         assert_eq!(meta.cfa_phase, 1 | (3 << 8));
+        // The phase follows the read-out window, not the absolute row.
+        assert_eq!(cfa_phase(1000, 3252, 0, 3250), 2 << 8);
+        assert_eq!(cfa_phase(1000, 3252, 0, 2880), 0);
     }
 
     #[test]

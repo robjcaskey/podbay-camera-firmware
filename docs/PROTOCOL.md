@@ -187,7 +187,9 @@ header bytes (128), and adds, little-endian:
 0x62  u16  focus target
 0x64  u32  focus command counter; bit 31 = settled
 0x68  u16  black level (0x0008 DATA_PEDESTAL)
-0x6a  u16  CFA phase: low byte sensor_x % 4, high byte sensor_y % 4
+0x6a  u16  CFA phase of the packet's first pixel, relative to the read-out
+           window origin: low byte (sensor_x - window_x) % 4, high byte
+           (sensor_y - window_y) % 4
 0x6c  u32  region generation
 0x70  u32  readout: binning | scale << 8 | resolution << 16
 0x74  u16  correction state: bit0 0x0B04 BLC, bit1 0x0B05 mapped couplet,
@@ -253,10 +255,17 @@ band; signal above 64 against exposure lines is linear with an intercept of
 about 0.2 codes. At gain 994 and 1008 the 1-line mean rises to 64.21 and
 64.47.
 
-CFA: the sensor is quad Bayer. Over a full 8000x6000 1x1 capture the 2x2
-same-colour blocks by absolute (y % 4, x % 4) are R at (0-1, 0-1), G at
-(0-1, 2-3) and (2-3, 0-1), B at (2-3, 2-3); the two G sites agree to 1 %
-across bright tiles. This matches 0x0006 = 1.
+CFA: the sensor is quad Bayer, and the mosaic restarts at the read-out
+window origin, not at absolute sensor row 0. Relative to the window origin
+the 2x2 same-colour blocks by (y % 4, x % 4) are R at (0-1, 0-1), G at
+(0-1, 2-3) and (2-3, 0-1), B at (2-3, 2-3), matching 0x0006 = 1. Measured
+at 2800 lines, gain 994, same static scene: over a full 8000x6000 capture
+stitched from windows at y = 0, 576, ..., 5424 (all multiples of 4) the two
+G sites agree to 1 % across bright tiles; a window at y = 3250 (2 rows off
+that grid) also starts on red rows (site means above black 18.6 R, 15.9 and
+16.3 G, 4.6 B by window-relative position), where absolute phase would put
+red on its rows 2-3. Eye and region crops take their phase from their
+offset inside the window.
 
 ### Analogue gain argument
 

@@ -2271,7 +2271,7 @@ impl Graph {
             focus_target,
             focus_counter: (focus_counter & !FOCUS_SETTLED_BIT) | if settled { FOCUS_SETTLED_BIT } else { 0 },
             black_level: registers.black_level.unwrap_or(0),
-            cfa_phase: cfa_phase(self.origin_x, self.origin_y),
+            cfa_phase: cfa_phase(self.origin_x, self.origin_y, self.origin_x, self.origin_y),
             region_generation,
             readout_mode: readout_mode(binning, scale, self.resolution),
             correction_state: registers.correction_state.unwrap_or(0),
@@ -2284,7 +2284,7 @@ impl Graph {
     fn place_meta(&self, meta: &FrameMeta, x: u32, y: u32) -> FrameMeta {
         let rows = u64::from(y.saturating_sub(self.origin_y));
         FrameMeta {
-            cfa_phase: frame_meta::cfa_phase(x, y),
+            cfa_phase: frame_meta::cfa_phase(x, y, self.origin_x, self.origin_y),
             exposure_start_ns: meta.exposure_start_ns + rows * u64::from(meta.line_time_ns),
             ..*meta
         }
