@@ -573,6 +573,7 @@ def deployment_script(
 [ "$(readlink /proc/$(pidof camera)/exe)" = /app/bin/camera ]
 grep -q '^remo_sensor_imx582 ' /proc/modules
 camera_pid=$(pidof camera)
+echo "pre-kill: unbind_waits=$(dmesg | grep -c UnBindChannelPort) uptime=$(cut -d' ' -f1 /proc/uptime) camera_threads=$(awk '/^Threads:/{print $2}' /proc/$camera_pid/status) D=$(for t in /proc/$camera_pid/task/*; do awk '$3=="D"{print $2}' $t/stat; done | tr '\n' ' ')" >&2
 kill -KILL "$camera_pid"
 camera_state=unknown
 for attempt in 1 2 3 4 5; do
@@ -586,6 +587,7 @@ for attempt in 1 2 3 4 5; do
     fi
     sleep 1
 done
+echo "post-kill: state=$camera_state threads=$(awk '/^Threads:/{print $2}' /proc/$camera_pid/status 2>/dev/null) unbind_waits=$(dmesg | grep -c UnBindChannelPort)" >&2
 if [ "$camera_state" != gone ] && [ "$camera_state" != Z ]; then
     echo "camera did not quiesce: $camera_state" >&2
     reboot
@@ -681,10 +683,60 @@ def detect_runtime(ssh: list[str]) -> str:
     return result
 
 
+def _read_protocol_line(connection: socket.socket, limit: int = 4096) -> bytes:
+    # Do not over-read the next binary packet or JSONL event.
+    line = bytearray()
+    while len(line) <= limit:
+        byte = connection.recv(1)
+        if not byte:
+            raise RuntimeError("camera closed the protocol connection")
+        line.extend(byte)
+        if byte == b"\n":
+            return bytes(line)
+    raise RuntimeError("camera protocol line exceeds limit")
+
+
 def shutdown_source_service(args: argparse.Namespace) -> None:
-    with socket.create_connection((args.host, 5001), timeout=2.0) as connection:
-        connection.sendall(b"SHUTDOWN\n")
-        response = connection.recv(128)
+    # Discover support without taking ownership or activating the sensor. Old
+    # demand-port releases reject SESSION_CAPS; this is the migration boundary.
+    with socket.create_connection((args.host, 5001), timeout=2.0) as probe:
+        probe.sendall(b"SESSION_CAPS\n")
+        caps = _read_protocol_line(probe)
+    if not caps.startswith(b"OK SESSION_CAPS 1 "):
+        if not caps.startswith(b"ERR "):
+            raise RuntimeError(f"unsupported camera session capabilities: {caps!r}")
+        with socket.create_connection((args.host, 5001), timeout=2.0) as connection:
+            connection.sendall(b"SHUTDOWN\n")
+            response = _read_protocol_line(connection)
+    else:
+        # Keep the coordination session alive until the authenticated shutdown
+        # completes. Priority is generic and never auto-selects a sensor mode.
+        with socket.create_connection((args.host, 5001), timeout=5.0) as session:
+            session.sendall(b"SESSION 1\nREQUEST 65535\n")
+            deadline = time.monotonic() + 10.0
+            while True:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("timed out waiting for maintenance lease")
+                event = json.loads(_read_protocol_line(session))
+                if event.get("schema") != "podbay.event.v1":
+                    raise RuntimeError("unexpected camera session schema")
+                if event.get("event") == "error":
+                    raise RuntimeError("camera rejected maintenance lease")
+                if event.get("event") == "lease_granted":
+                    session_id, epoch = event.get("session"), event.get("epoch")
+                    credential = event.get("credential")
+                    if (type(session_id) is not int or session_id <= 0
+                        or type(epoch) is not int or epoch <= 0
+                        or not isinstance(credential, str) or len(credential) != 32
+                        or any(c not in "0123456789abcdef" for c in credential)):
+                        raise RuntimeError("invalid maintenance lease grant")
+                    break
+            with socket.create_connection((args.host, 5001), timeout=3.0) as connection:
+                connection.sendall(f"LEASE {session_id} {epoch} {credential}\n".encode("ascii"))
+                if _read_protocol_line(connection) != b"OK LEASE\n":
+                    raise RuntimeError("camera rejected maintenance credential")
+                connection.sendall(b"SHUTDOWN\n")
+                response = _read_protocol_line(connection)
     if response != b"OK SHUTDOWN\n":
         raise RuntimeError(f"source service refused graceful shutdown: {response!r}")
 

@@ -205,3 +205,69 @@ Hardware-independent service tests require no vendor link libraries:
 ```sh
 CARGO_TARGET_DIR=/path/outside/repository cargo test --offline --manifest-path camera-service/Cargo.toml
 ```
+
+## Standard-port sessions and priority leases (session extension 1)
+
+Coordination and data share TCP 5001. The former dedicated demand/presence port
+5003 is removed. `SESSION_CAPS` advertises session version and motion limits;
+`SESSION 1` starts a persistent `podbay.event.v1` JSONL session. See
+[CLIENT_SESSIONS.md](CLIENT_SESSIONS.md) for ownership and handover semantics.
+
+`REQUEST <u16>` queues a numeric priority (higher first, FIFO among equals).
+`RELEASE` withdraws the request. An idle session causes no sensor reads. A
+`lease_granted` event provides session, epoch and unpredictable credential;
+revocation closes all bound data/control sockets, invalidates the credential,
+and retains the displaced request in the priority queue. New grants follow
+hardware quiescence. A grant does not select a sensor mode.
+
+Only the current owner can request `MODE none|presence|smart-roi` and
+`MOTION ON|OFF`. Mode events contain effective/applied mode, generation,
+applied_generation, motion_enabled and fault. Hardware use requires matching
+applied generation and no fault. Every capture/control socket first sends
+`LEASE <session> <epoch> <credential>` and waits for `OK LEASE`. This includes
+administrative `SHUTDOWN`. Metadata VERSION/SESSION_CAPS/REGION_CAPS remain
+unleased. The actuator port remains 5002 and uses the same credential.
+
+Motion can be enabled only in an applied configuration within the advertised
+limits: 128x96 minimum, 3,000,000 output pixels maximum, known rate at most 15fps,
+and 45,000,000 output pixels/second maximum. An active motion gate rejects
+incompatible MODE and SENSOR SET/PREVIEW transitions and transient scan/coarse
+retunes. Standby is always allowed. Revocation clears the gate. The proven
+presence preset is full-field native 2000x1500, 4x4 binning, with working analogue
+gain and physical integration preserved. Camera-side processing only compares
+64x48 sparse Bayer-cell averages about once per second. Sensor streaming rate
+is separate from comparison rate.
+
+Motion JSONL events retain the historical event name `presence`, but only carry
+scene_change, generation, sequence, sensor_timestamp_ns and bounded validity.
+They never assert person/seat occupancy. Missing/non-advancing frames are unknown;
+a still person may produce scene_change=absent. Comparison resets retain the
+stream's monotonically increasing sequence.
+
+Authenticated native image commands work in the currently applied geometry:
+
+- `SNAPSHOT sequence width height`: one OTH1 gray16 packet.
+- `FEED sequence width height frames interval_ms`: 1..60 OTH1 packets, successive
+  sequence numbers, 200..2000ms interval. A client can cancel by closing its socket.
+
+Output must fit the source and contain at most 307200 pixels. Payloads contain
+10-bit native-derived Bayer-cell averages in little-endian u16 containers, with
+camera acquisition-clock timestamps (not verified hardware exposure timestamps).
+No JPEG or sensor retune occurs. Motion comparison
+continues during feeds; lease revocation interrupts both the feed and its wait.
+
+The external host provider runs MediaPipe after motion opens the gate, continues
+fresh inference while following a person even without motion, and returns to
+motion-only operation after repeated unknown results. No-detection is unknown,
+not assumed absence. The host applies exposure normalization to an inference
+copy; native transport is unchanged. Sensor crop zoom and focus control share
+the ordinary authenticated client API. Host UPC ownership is still required
+whenever a local Throne runtime exists.
+
+Sensor-rate admission uses the higher of the nominal rate and the fastest of
+consecutive source-frame intervals measured during activation/reconfiguration.
+Mode events expose this conservative bound as `sensor.fps_bound`. Exposure
+changes update the bound using their frame-length ratio. Motion enablement
+serializes with control transactions. While motion is enabled, sensor readout
+timing changes require disabling it first; exposure changes cannot shorten the
+frame period. `MODE none` clears the motion gate as well as stopping reads.

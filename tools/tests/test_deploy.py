@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import types
 import sys
 import tempfile
 import unittest
@@ -15,6 +17,44 @@ assert SPEC is not None and SPEC.loader is not None
 DEPLOY = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = DEPLOY
 SPEC.loader.exec_module(DEPLOY)
+
+
+class WireSocket:
+    def __init__(self, data):
+        self.data = bytearray(data)
+        self.sent = []
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def recv(self, n):
+        result = bytes(self.data[:n]); del self.data[:n]; return result
+    def sendall(self, data): self.sent.append(data)
+
+class ShutdownSessionTests(unittest.TestCase):
+    def test_new_service_shutdown_requires_live_maintenance_lease(self):
+        credential = "ab" * 16
+        probe = WireSocket(b"OK SESSION_CAPS 1 PRIORITY_U16\n")
+        event = dict(schema="podbay.event.v1", event="lease_granted", session=4, epoch=9, credential=credential)
+        session = WireSocket(json.dumps(event).encode() + b"\n")
+        control = WireSocket(b"OK LEASE\nOK SHUTDOWN\n")
+        with mock.patch.object(DEPLOY.socket, "create_connection", side_effect=[probe, session, control]):
+            DEPLOY.shutdown_source_service(types.SimpleNamespace(host="camera"))
+        self.assertEqual(session.sent, [b"SESSION 1\nREQUEST 65535\n"])
+        self.assertEqual(control.sent, [f"LEASE 4 9 {credential}\n".encode(), b"SHUTDOWN\n"])
+
+    def test_old_service_migration_uses_legacy_shutdown(self):
+        probe = WireSocket(b"ERR smart-roi session required\n")
+        control = WireSocket(b"OK SHUTDOWN\n")
+        with mock.patch.object(DEPLOY.socket, "create_connection", side_effect=[probe, control]):
+            DEPLOY.shutdown_source_service(types.SimpleNamespace(host="camera"))
+        self.assertEqual(control.sent, [b"SHUTDOWN\n"])
+
+    def test_new_service_does_not_fall_back_when_lease_is_rejected(self):
+        probe = WireSocket(b"OK SESSION_CAPS 1 PRIORITY_U16\n")
+        session = WireSocket(b'{"schema":"podbay.event.v1","event":"error"}\n')
+        with mock.patch.object(DEPLOY.socket, "create_connection", side_effect=[probe, session]) as connect:
+            with self.assertRaises(RuntimeError):
+                DEPLOY.shutdown_source_service(types.SimpleNamespace(host="camera"))
+        self.assertEqual(connect.call_count, 2)
 
 
 class DeployProviderTests(unittest.TestCase):

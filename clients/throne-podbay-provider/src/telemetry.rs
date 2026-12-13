@@ -1,0 +1,22 @@
+//! Coarse, bounded diagnostics: no images, landmarks, identities or lease secrets.
+use serde_json::json;
+use std::{fs::{self,OpenOptions},io::Write,path::PathBuf,time::Instant};
+#[derive(Default)]
+struct Counts {motion:u64,quiet:u64,unknown:u64,skipped:u64,inferences:u64,inference_ms:u64,person:u64,no_person:u64,gate_probes:u64,gate_probe_misses:u64,gate_probe_ms:u64,quiet_probes:u64,quiet_probe_misses:u64,ambient:u64,burst_inferences:u64,baseline_fraction:f64,baseline_mean:f64,ready_ms:u64,gated_ms:u64,tracking_ms:u64}
+pub struct Telemetry {start:Instant,last:Instant,ready:bool,tracking:bool,counts:Counts,path:Option<PathBuf>,last_person:Option<Instant>}
+impl Telemetry {
+ pub fn new()->Self {let now=Instant::now();Self{start:now,last:now,ready:false,tracking:false,counts:Counts::default(),path:std::env::var_os("PODBAY_GATE_LOG").map(PathBuf::from),last_person:None}}
+ pub fn tick(&mut self,ready:bool,tracking:bool){let now=Instant::now();let ms=now.duration_since(self.last).as_millis() as u64;if self.ready{self.counts.ready_ms+=ms;if self.tracking{self.counts.tracking_ms+=ms;}else{self.counts.gated_ms+=ms;}}self.last=now;self.ready=ready;self.tracking=tracking;if now.duration_since(self.start).as_secs()>=60{self.flush();}}
+ pub fn motion(&mut self,state:&str){match state{"present"=>self.counts.motion+=1,"absent"=>self.counts.quiet+=1,_=>self.counts.unknown+=1}}
+ pub fn skip(&mut self){self.counts.skipped+=1;}
+ // Quiet inferences (startup/handover check, settle after motion) are counted apart from motion gate probes.
+ pub fn ambient(&mut self,level:(f64,f64)){self.counts.ambient+=1;self.counts.baseline_fraction=level.0;self.counts.baseline_mean=level.1;}
+ pub fn inference(&mut self,ms:u64,person:bool,tracking:bool,motion:bool,burst:bool){let c=&mut self.counts;c.inferences+=1;if burst{c.burst_inferences+=1;}c.inference_ms+=ms;if person{c.person+=1;self.last_person=Some(Instant::now());}else{c.no_person+=1;}if !tracking && motion{c.gate_probes+=1;c.gate_probe_ms+=ms;if !person{c.gate_probe_misses+=1;}}else if !tracking{c.quiet_probes+=1;if !person{c.quiet_probe_misses+=1;}}}
+ fn flush(&mut self){let elapsed=self.start.elapsed().as_millis() as u64;let c=&self.counts;
+  let v=json!({"schema":"throne.gate-debug.v1","unix_ms":crate::now_ms(),"window_ms":elapsed,"ready_ms":c.ready_ms,"tracking_ms":c.tracking_ms,"gated_ms":c.gated_ms,"motion_events":c.motion,"quiet_events":c.quiet,"unknown_events":c.unknown,"skipped_inferences":c.skipped,"inferences":c.inferences,"inference_wall_ms":c.inference_ms,"person_results":c.person,"no_person_results":c.no_person,"gate_probes":c.gate_probes,"gate_probe_misses":c.gate_probe_misses,"gate_probe_wall_ms":c.gate_probe_ms,"quiet_probes":c.quiet_probes,"ambient_events":c.ambient,"burst_inferences":c.burst_inferences,"ambient_baseline_fraction":c.baseline_fraction,"ambient_baseline_mean":c.baseline_mean,"quiet_probe_misses":c.quiet_probe_misses,"since_person_ms":self.last_person.map(|t|t.elapsed().as_millis() as u64),"inference_wall_pct":percent(c.inference_ms,elapsed),"gated_probe_wall_pct":percent(c.gate_probe_ms,c.gated_ms),"gate_skip_pct":percent(c.skipped,c.skipped+c.inferences),"warning":if c.gate_probe_misses>=10 && c.gate_probe_misses*100>=c.gate_probes.max(1)*80 {Some("repeated_motion_probes_without_person")}else{None}});
+  eprintln!("{v}");if let Some(path)=&self.path{let result=(||->std::io::Result<()>{if let Some(parent)=path.parent(){fs::create_dir_all(parent)?;}if fs::metadata(path).is_ok_and(|m|m.len()>=2*1024*1024){fs::rename(path,path.with_extension("jsonl.1"))?;}let mut f=OpenOptions::new().create(true).append(true).open(path)?;writeln!(f,"{v}")})();if let Err(e)=result{eprintln!("gate debug log: {e}");}}
+  self.counts=Counts::default();self.start=Instant::now();
+ }
+}
+fn percent(n:u64,d:u64)->f64 {if d==0{0.0}else{(n as f64*10000.0/d as f64).round()/100.0}}
+#[cfg(test)]mod tests{use super::*;#[test]fn counters_distinguish_tracking_and_failed_gate_probes(){let mut t=Telemetry::new();t.motion("present");t.inference(20,false,false,true,false);t.inference(30,true,false,true,true);t.inference(40,true,true,true,false);t.inference(10,false,false,false,false);t.skip();assert_eq!(t.counts.gate_probes,2);assert_eq!(t.counts.gate_probe_misses,1);assert_eq!(t.counts.inference_ms,100);assert_eq!(t.counts.quiet_probes,1);assert_eq!(t.counts.quiet_probe_misses,1);assert_eq!(t.counts.gate_probe_ms,50);assert_eq!(t.counts.skipped,1);assert_eq!(percent(0,0),0.0);assert_eq!(percent(1,4),25.0);}}

@@ -117,6 +117,20 @@ pins the freshly generated temporary SSH host key in the isolated mode-0600
 and never uses the user's persistent `known_hosts`. Power cycling removes the
 camera's temporary network/SSH state.
 
+After a host reboot or camera power cycle, `tools/pw203_bringup.py` runs the
+whole sequence without a physical replug: it returns immediately when
+`192.168.88.10:5001` already answers; otherwise it switches a UVC-mode camera to
+USB Ethernet, moves the gadget's interfaces from `cdc_subset` to `rndis_host`
+(this host's `cdc_subset` tends to claim only the data interface, leaving HTTP
+and SSH silent), bootstraps SSH on the resulting interface, deploys the cached
+service and verifies the RAW port. A stalled stage re-enumerates the camera
+through sysfs `authorized` (a software replug) and retries, at most
+`--replugs` times. `--status` reports the current stage only.
+
+```bash
+python3 tools/pw203_bringup.py
+```
+
 Once a compatible service is already running on the camera at
 `192.168.88.10:5001`, run the proof viewer on the user's computer:
 

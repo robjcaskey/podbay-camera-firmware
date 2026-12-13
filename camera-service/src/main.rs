@@ -1,7 +1,12 @@
+mod lease;
+mod motion_budget;
+mod native_feed;
+mod demand;
+mod presence;
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -602,6 +607,42 @@ struct Config {
     pixel_format: u32,
 }
 
+fn motion_geometry(config: &Config) -> motion_budget::Geometry {
+    motion_budget::Geometry { width: config.tile_width, height: config.tile_height, fps: config.sensor_fps }
+}
+
+fn measured_fps(timestamps:[u64;3],nominal:u32)->Result<u32,String> {
+    let first=timestamps[1].checked_sub(timestamps[0]).filter(|v|*v>0).ok_or("non-advancing sensor cadence")?;
+    let second=timestamps[2].checked_sub(timestamps[1]).filter(|v|*v>0).ok_or("non-advancing sensor cadence")?;
+    Ok(nominal.max(1_000_000_000u64.div_ceil(first.min(second)).min(u64::from(u32::MAX)) as u32))
+}
+fn measured_geometry(graph:&mut Graph,config:&Config)->Result<motion_budget::Geometry,String> {
+    // Buffered frames can be dequeued in a burst. Remove that backlog before
+    // using camera acquisition intervals as a conservative delivered-rate bound.
+    graph.discard_queued_frames(2)?;
+    let mut timestamps=[0;3];
+    for timestamp in &mut timestamps {*timestamp=graph.acquire_frame_with_timeout(COARSE_FRAME_WAIT)?.timestamp_ns;}
+    Ok(motion_budget::Geometry{fps:measured_fps(timestamps,config.sensor_fps)?,..motion_geometry(config)})
+}
+
+fn bounded_presence_geometry(graph:&mut Graph,config:&mut Config)->Result<motion_budget::Geometry,String> {
+    let mut geometry=measured_geometry(graph,config)?;
+    for _ in 0..3 {
+        if geometry.fps<=10 {return Ok(geometry);}
+        let frame_length=(u64::from(config.frame_length)*u64::from(geometry.fps)).div_ceil(10);
+        if frame_length>u64::from(u16::MAX) {return Err("presence frame-rate bound exceeds sensor frame-length range".into());}
+        let frame_length=frame_length as u16;
+        eprintln!("presence rate admission: delivered bound={}fps; frame_length {} -> {} (exposure/gain retained)",geometry.fps,config.frame_length,frame_length);
+        graph.sensor.as_mut().ok_or("sensor is not open")?.set_exposure(frame_length,config.coarse,config.gain)?;
+        config.frame_length=frame_length;
+        graph.discard_queued_frames(2)?;
+        graph.discard_next_frames(2)?;
+        geometry=measured_geometry(graph,config)?;
+    }
+    if geometry.fps>10 {return Err("presence frame rate did not settle within its bound".into());}
+    Ok(geometry)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SensorTransition {
     Unchanged,
@@ -904,8 +945,24 @@ fn sensor_crop_config(
         }
         _ => unreachable!(),
     }
+    // A resident presence zoom changes field of view, not exposure policy or
+    // frame rate. Preserve the lease owner's proven low-light settings.
+    if binning==4 && base.sensor_binning==4 && base.sensor_scale==1 {
+        next.frame_length=base.frame_length;next.coarse=base.coarse;
+        next.gain=base.gain;next.sensor_fps=base.sensor_fps;
+    }
     validate_config(&next)?;
     Ok(next)
+}
+
+fn presence_config(base:&Config)->Result<Config,String> {
+    let mut coarse=sensor_crop_config(base,0,0,SENSOR_WIDTH,SENSOR_HEIGHT,4)?;
+    let timing=matching_coarse_exposure(ExposureTiming::from_config(base));
+    coarse.frame_length=timing.frame_length;
+    coarse.coarse=timing.coarse_lines;
+    coarse.gain=base.gain;
+    coarse.sensor_fps=10;
+    Ok(coarse)
 }
 
 fn full_sensor_scaled_config(base: &Config) -> Result<Config, String> {
@@ -984,13 +1041,21 @@ impl Sensor {
     }
 
     fn read_register(&mut self, register: u16) -> Result<u8, String> {
-        self.file
-            .write_all(&[(register >> 8) as u8, register as u8])
-            .map_err(|e| format!("select IMX582 register 0x{register:04x}: {e}"))?;
+        // One combined write+read (repeated start) transaction. A separate
+        // address write and read let other masters on i2c-1 (the MI sensor
+        // driver's AE writes) move the IMX582 register pointer in between, so
+        // attestation occasionally read 0x00 and killed live region moves.
+        let mut address = [(register >> 8) as u8, register as u8];
         let mut value = [0u8; 1];
-        self.file
-            .read_exact(&mut value)
-            .map_err(|e| format!("read IMX582 register 0x{register:04x}: {e}"))?;
+        let mut messages = [
+            I2cMessage { address: SENSOR_I2C_ADDRESS as u16, flags: 0, length: 2, buffer: address.as_mut_ptr() },
+            I2cMessage { address: SENSOR_I2C_ADDRESS as u16, flags: I2C_M_RD, length: 1, buffer: value.as_mut_ptr() },
+        ];
+        let mut transaction = I2cTransaction { messages: messages.as_mut_ptr(), count: messages.len() as u32 };
+        let result = unsafe { ioctl(self.file.as_raw_fd(), I2C_RDWR, &mut transaction) };
+        if result < 0 {
+            return Err(format!("read IMX582 register 0x{register:04x}: {}", std::io::Error::last_os_error()));
+        }
         Ok(value[0])
     }
 
@@ -1531,6 +1596,17 @@ impl Graph {
         }
         graph.configure_pipeline(config)?;
         Ok(graph)
+    }
+
+    fn suspend(&mut self) -> Result<(),String> {
+        // Drain/disable VIF while frame boundaries still arrive, then standby.
+        if self.depth_enabled {mi("MI_SYS_SetChnOutputPortDepth(idle)",unsafe {MI_SYS_SetChnOutputPortDepth(0,&mut self.port,0,2)})?;self.depth_enabled=false;}
+        if self.output_fd>=0 {mi("MI_SYS_CloseFd(idle)",unsafe{MI_SYS_CloseFd(self.output_fd)})?;self.output_fd=-1;}
+        if self.port_enabled {mi("MI_VIF_DisableOutputPort(idle)",unsafe{MI_VIF_DisableOutputPort(0,0)})?;self.port_enabled=false;}
+        if self.device_enabled {mi("MI_VIF_DisableDev(idle)",unsafe{MI_VIF_DisableDev(0)})?;self.device_enabled=false;}
+        if let Some(sensor)=self.sensor.as_mut(){sensor.write_register(0x0100,0)?;}
+        self.stop_pipeline();
+        Ok(())
     }
 
     fn stop_pipeline(&mut self) {
@@ -2474,65 +2550,253 @@ fn main() {
     }
 }
 
+/// Wait (bounded) until no thread of the killed stock `camera` process is left
+/// alive. A zombie leader with live sibling threads is still tearing down MI.
+fn wait_for_firmware_camera_exit(limit: Duration) {
+    let live = || -> usize {
+        let Ok(entries) = fs::read_dir("/proc") else { return 0 };
+        entries.flatten().filter_map(|e| {
+            let pid = e.file_name().to_str()?.parse::<u32>().ok()?;
+            (fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.trim() == "camera").then_some(pid)
+        }).map(|pid| fs::read_dir(format!("/proc/{pid}/task")).map(|t| t.flatten().filter(|t| {
+            fs::read_to_string(t.path().join("stat")).ok().and_then(|s| s.rsplit(')').next().map(|r| r.split_whitespace().next()!=Some("Z"))).unwrap_or(false)
+        }).count()).unwrap_or(0)).sum()
+    };
+    let start = Instant::now();
+    let first = live();
+    while live() > 0 && start.elapsed() < limit { thread::sleep(Duration::from_millis(50)); }
+    eprintln!("Podbay startup: firmware camera threads alive={first} -> {} after {} ms", live(), start.elapsed().as_millis());
+}
+
 fn run() -> Result<(), String> {
+    use demand::{Event,Mode};
+    use std::sync::mpsc::{sync_channel,RecvTimeoutError};
     let config = parse_args(env::args().skip(1).collect())?;
     validate_config(&config)?;
-    eprintln!(
-        "opening standalone IMX582 RAW10 graph: output={}x{} binning={}x{} physical={}x{} origin={},{} listen={} settle={}",
-        config.tile_width,
-        config.tile_height,
-        config.sensor_binning,
-        config.sensor_binning,
-        config.tile_width * config.sensor_binning * config.sensor_scale,
-        config.tile_height * config.sensor_binning * config.sensor_scale,
-        config.initial_x,
-        config.initial_y,
-        config.listen,
-        config.settle_frames
-    );
-    let mut base_config = config.clone();
-    let mut graph = Some(Graph::open(&config)?);
-    let live_eye_roi = Arc::new(Mutex::new(None::<LiveEyeRoi>));
-    let regions = Arc::new(Mutex::new(RegionControl::default()));
-    let sensor_mode = Arc::new(Mutex::new(SensorMode::from_config(&config)));
-    let exposure_timing = Arc::new(AtomicU32::new(ExposureTiming::from_config(&config).pack()));
-    let telemetry = Arc::new(Mutex::new(CameraTelemetry::new()));
-    let vcm_control = config.vcm_control.clone();
-    let control_roi = Arc::clone(&live_eye_roi);
-    let control_regions = Arc::clone(&regions);
-    let control_mode = Arc::clone(&sensor_mode);
-    let control_telemetry = Arc::clone(&telemetry);
-    let control_exposure_timing = Arc::clone(&exposure_timing);
-    thread::Builder::new()
-        .name("pw203-vcm-control".to_string())
-        .spawn(move || {
-            if let Err(error) = serve_vcm_control(
-                &vcm_control,
-                control_roi,
-                control_mode,
-                control_telemetry,
-                control_exposure_timing,
-                control_regions,
-            ) {
-                eprintln!("VCM control stopped: {error}");
+    let listener=TcpListener::bind(&config.listen).map_err(|e|e.to_string())?;
+    // The source-warm handoff may leave the sensor streaming. Stop imaging
+    // directly before opening any MI capture graph; register writes are not captures.
+    // But first let the killed firmware camera finish dying: its ISP worker can
+    // still be inside an MI channel unbind that completes only on the next VIF
+    // frame. Stopping the stream under it strands that unbind forever and every
+    // later MI graph (the first Podbay mode) then blocks in D state.
+    wait_for_firmware_camera_exit(Duration::from_secs(10));
+    Sensor::open(4,4,1,1)?.write_register(0x0100,0)?;
+    let mut graph:Option<Graph>=None;
+    let mut base_config=config.clone();
+    let mut active_config=config.clone();
+    let (events,wake)=sync_channel(32);
+    let demand=demand::Demand::new(events);
+    demand.presets(motion_geometry(&presence_config(&base_config)?),motion_geometry(&base_config));
+    let live_eye_roi=Arc::new(Mutex::new(None::<LiveEyeRoi>));
+    let regions=Arc::new(Mutex::new(RegionControl::default()));
+    let sensor_mode=Arc::new(Mutex::new(SensorMode::from_config(&config)));
+    let exposure_timing=Arc::new(AtomicU32::new(ExposureTiming::from_config(&config).pack()));
+    let telemetry=Arc::new(Mutex::new(CameraTelemetry::new()));
+    {
+        let d=Arc::clone(&demand);thread::Builder::new().name("podbay-data-accept".into()).spawn(move||{
+            if let Err(e)=demand::listen_data(listener,d,PROTOCOL_VERSION){eprintln!("data listener failed: {e}");std::process::exit(1);}
+        }).map_err(|e|e.to_string())?;
+        let d=Arc::clone(&demand);let roi=Arc::clone(&live_eye_roi);let mode=Arc::clone(&sensor_mode);
+        let timing=Arc::clone(&exposure_timing);let t=Arc::clone(&telemetry);let r=Arc::clone(&regions);
+        let address=config.vcm_control.clone();
+        thread::Builder::new().name("pw203-vcm-control".into()).spawn(move||{
+            if let Err(e)=serve_vcm_control(&address,roi,mode,t,timing,r,d){eprintln!("VCM control failed: {e}");std::process::exit(1);}
+        }).map_err(|e|e.to_string())?;
+    }
+    eprintln!("Podbay startup: no sensor reads; unified sessions on {}", config.listen);
+    let mut attempted=None;
+    let mut next_sample=Instant::now();
+    let mut motion=presence::Comparison::default();
+    let mut motion_revision=demand.motion_revision();
+    loop {
+        if demand.needs_grant() {
+            let _hardware=demand.hardware.write().map_err(|_|"hardware transition lock poisoned")?;
+            if demand.snapshot().1==Mode::SmartRoi {
+                let timing=ExposureTiming::unpack(exposure_timing.load(Ordering::Relaxed));
+                base_config.frame_length=timing.frame_length;base_config.coarse=timing.coarse_lines;
             }
-        })
-        .map_err(|error| format!("spawn VCM control: {error}"))?;
-    let listener =
-        TcpListener::bind(&config.listen).map_err(|e| format!("bind {}: {e}", config.listen))?;
-    eprintln!("standalone raw tile service listening on {}", config.listen);
-    for connection in listener.incoming() {
-        match connection {
-            Ok(stream) => {
+            if let Some(mut previous)=graph.take(){previous.suspend()?;}
+            regions.lock().map_err(|_|"region state poisoned")?.finish();
+            *live_eye_roi.lock().map_err(|_|"ROI state poisoned")?=None;
+            motion.reset_baseline();
+            let generation=demand.snapshot().2;
+            demand.applied(Mode::None,generation,None,false);
+            demand.grant_at_quiescent_boundary().map_err(|e|e.to_string())?;
+            attempted=None;
+        }
+        let (wanted,applied,generation,_) = demand.snapshot();
+        if demand.transition_pending() && attempted!=Some(generation) {
+            let _hardware=demand.hardware.write().map_err(|_|"hardware transition lock poisoned")?;
+            if applied==Mode::SmartRoi {
+                let timing=ExposureTiming::unpack(exposure_timing.load(Ordering::Relaxed));
+                base_config.frame_length=timing.frame_length;base_config.coarse=timing.coarse_lines;
+            }
+            if let Some(mut previous)=graph.take(){previous.suspend()?;}
+            regions.lock().map_err(|_|"region state poisoned")?.finish();
+            *live_eye_roi.lock().map_err(|_|"ROI state poisoned")?=None;
+            motion.reset_baseline();
+            let mut target=match wanted {Mode::SmartRoi=>Some(base_config.clone()),Mode::Presence=>{
+                Some(presence_config(&base_config)?)
+            },Mode::None=>None};
+            let mut applied_geometry=None;
+            let opened=target.as_mut().map(|config| {
+                // The coarse resident retune depends on the proven fine PLL/MIPI
+                // setup. Cold-opening a scaled coarse graph omits that setup and
+                // leaves VIF without usable frames. No graph exists before demand.
+                let mut graph=Graph::open(if wanted==Mode::Presence {&base_config} else {config})?;
+                if wanted==Mode::Presence {
+                    graph.acquire_frame_with_timeout(base_config.frame_timeout)?;
+                    graph.reconfigure_geometry_live(config)?;
+                    thread::sleep(Duration::from_millis(COARSE_REARM_DWELL_MS));
+                    graph.rearm_vif_output_live()?;
+                }
+                // Report applied only after a real frame demonstrates readiness.
+                if let Err(first)=graph.acquire_frame_with_timeout(COARSE_FRAME_WAIT) {
+                    graph.rearm_vif_output_live()?;
+                    graph.acquire_frame_with_timeout(COARSE_FRAME_WAIT)
+                        .map_err(|second|format!("mode readiness failed: first={first}; rearmed={second}"))?;
+                }
+                applied_geometry=Some(if wanted==Mode::Presence {bounded_presence_geometry(&mut graph,config)?}else{measured_geometry(&mut graph,config)?});
+                Ok::<Graph,String>(graph)
+            }).transpose();
+            match opened {
+                Ok(next)=>{
+                    graph=next;
+                    if let Some(config)=target.as_ref() {
+                        *sensor_mode.lock().map_err(|_|"sensor mode poisoned")?=SensorMode::from_config(&config);
+                        exposure_timing.store(ExposureTiming::from_config(&config).pack(),Ordering::Relaxed);
+                    }
+                    if let Some(config)=target {active_config=config;}
+                    demand.applied(wanted,generation,applied_geometry,false);next_sample=Instant::now();
+                    eprintln!("Podbay applied mode {} generation={generation}",wanted.name());
+                }
+                Err(e)=>{
+                    Sensor::open(4,4,1,1)?.write_register(0x0100,0)?;
+                    demand.applied(Mode::None,generation,None,true);eprintln!("Podbay mode transition refused: {e}");
+                }
+            }
+            attempted=Some(generation);
+            continue; // Reconcile requests changed while hardware was transitioning.
+        }
+        let (_,applied,_,fault)=demand.snapshot();
+        let event=if applied!=Mode::None && demand.motion_enabled() && !fault {
+            match wake.recv_timeout(next_sample.saturating_duration_since(Instant::now())) {
+                Ok(event)=>Some(event),Err(RecvTimeoutError::Timeout)=>None,
+                Err(RecvTimeoutError::Disconnected)=>return Err("session event channel closed".into()),
+            }
+        } else {Some(wake.recv().map_err(|e|e.to_string())?)};
+        match event {
+            Some(Event::Changed)=>continue,
+            Some(Event::Data(mut stream,command,binding))=>{
+                if !binding.valid(){continue;}
+                // Administrative shutdown never needs to activate imaging.
+                if command.trim().eq_ignore_ascii_case("SHUTDOWN") {
+                    let _hardware=demand.hardware.write().map_err(|_|"hardware transition lock poisoned")?;
+                    if !binding.valid(){continue;}
+                    if let Some(mut graph)=graph.take(){graph.suspend()?;}
+                    stream.write_all(b"OK SHUTDOWN\n").map_err(|e|e.to_string())?;
+                    return Ok(());
+                }
+                if !demand.ready(){let _=stream.write_all(b"ERR sensor mode is not ready\n");continue;}
+                if matches!(command.split_whitespace().next(),Some("SNAPSHOT"|"FEED")) {
+                    let result=serve_native_feed(graph.as_mut().ok_or("sensor graph missing")?,&mut stream,&command,&demand,&binding,&mut motion,&mut motion_revision,&mut next_sample);
+                    if let Err(error)=result {eprintln!("native feed ended: {error}");}
+                    continue;
+                }
+                let timing=ExposureTiming::unpack(exposure_timing.load(Ordering::Relaxed));
+                active_config.frame_length=timing.frame_length;active_config.coarse=timing.coarse_lines;
+                let result=dispatch_data(&mut graph,stream,command,&mut active_config,&live_eye_roi,&sensor_mode,&telemetry,&exposure_timing,&regions,&demand,&binding);
+                if demand.snapshot().1==Mode::SmartRoi {base_config=active_config.clone();}
+                demand.presets(motion_geometry(&presence_config(&base_config)?),motion_geometry(&base_config));
+                if !result? {if let Some(mut graph)=graph.take(){graph.suspend()?;}return Ok(());}
+            }
+            None=>{
+                let (wanted,applied,generation,_) = demand.snapshot();
+                if wanted==Mode::None || wanted!=applied || !demand.motion_enabled() {continue;}
+                let revision=demand.motion_revision();
+                if revision!=motion_revision {motion.reset_baseline();motion_revision=revision;}
+                let result=(||->Result<(String,u64,Vec<u8>),String>{
+                    let graph=graph.as_mut().ok_or("presence graph missing")?;
+                    // Compare a newly acquired exposure, not the oldest entry in
+                    // the two-buffer queue accumulated between motion samples.
+                    graph.discard_queued_frames(2)?;
+                    let frame=graph.acquire_frame_with_timeout(COARSE_FRAME_WAIT)?;
+                    let pixels=presence_thumbnail(&frame,graph.width,graph.height)?;
+                    Ok((motion.observe(frame.timestamp_ns,&pixels),frame.timestamp_ns,pixels))
+                })();
+                let (report,sample)=match result {Ok((report,timestamp,pixels))=>(report,Some((timestamp,pixels))),Err(e)=>{motion.reset_baseline();eprintln!("presence sample unavailable: {e}");(motion.observe(0,&[]),None)}};
+                demand.presence(generation,revision,report,sample);
+                next_sample=Instant::now()+Duration::from_secs(1);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_native_feed(graph:&mut Graph,stream:&mut TcpStream,command:&str,
+    demand:&Arc<demand::Demand>,binding:&demand::Binding,
+    motion:&mut presence::Comparison,motion_revision:&mut u64,next_sample:&mut Instant,
+)->Result<(),String> {
+    let request=match native_feed::Request::parse(command,graph.width,graph.height) {
+        Ok(request)=>request,
+        Err(error)=>{writeln!(stream,"ERR {error}").ok();return Ok(());}
+    };
+    let mut last_timestamp=None;
+    for index in 0..request.frames {
+        if !binding.valid() || !demand.ready(){return Ok(());}
+        let started=Instant::now();
+        let generation=demand.snapshot().2;
+        let revision=demand.motion_revision();
+        // Discard already queued buffers so inference starts from fresh evidence.
+        graph.discard_queued_frames(2)?;
+        let frame=graph.acquire_frame_with_timeout(COARSE_FRAME_WAIT)?;
+        if last_timestamp.is_some_and(|t|frame.timestamp_ns<=t){return Err("native feed received non-advancing source timestamp".into());}
+        last_timestamp=Some(frame.timestamp_ns);
+        if revision!=*motion_revision {motion.reset_baseline();*motion_revision=revision;}
+        if demand.motion_enabled() && Instant::now()>=*next_sample {
+            let pixels=presence_thumbnail(&frame,graph.width,graph.height)?;
+            demand.presence(generation,revision,motion.observe(frame.timestamp_ns,&pixels),Some((frame.timestamp_ns,pixels)));
+            *next_sample=Instant::now()+Duration::from_secs(1);
+        }
+        let payload=downsample_raw10_gray(&frame,graph.width,graph.height,request.width,request.height)?;
+        if !binding.valid() || !demand.ready(){return Ok(());}
+        let header=thumbnail_packet_header(0,request.sequence+u64::from(index),frame.timestamp_ns,
+            graph.origin_x,graph.origin_y,request.width,request.height,payload.len() as u32,0);
+        stream.write_all(&header).and_then(|()|stream.write_all(&payload)).map_err(|e|e.to_string())?;
+        if index+1<request.frames {
+            let delay=Duration::from_millis(request.interval_ms).saturating_sub(started.elapsed());
+            if !delay.is_zero() {
+                // A blocking socket wait is immediately interrupted by lease
+                // revocation. No spinning or sleep-based cancellation polling.
+                stream.set_read_timeout(Some(delay)).map_err(|e|e.to_string())?;
+                match stream.read(&mut [0u8;1]) {
+                    Err(e) if matches!(e.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock)=>{},
+                    _=>return Ok(()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_data(graph: &mut Option<Graph>, stream: TcpStream, command: String,
+    base_config: &mut Config, live_eye_roi: &Arc<Mutex<Option<LiveEyeRoi>>>,
+    sensor_mode: &Arc<Mutex<SensorMode>>, telemetry: &Arc<Mutex<CameraTelemetry>>,
+    exposure_timing: &Arc<AtomicU32>, regions: &Arc<Mutex<RegionControl>>,
+    demand: &Arc<demand::Demand>, binding: &demand::Binding) -> Result<bool,String> {
                 let action = match serve_client(
                     graph.as_mut().ok_or("camera graph unavailable")?,
                     stream,
-                    &mut base_config,
+                    command,
+                    base_config,
                     Arc::clone(&live_eye_roi),
                     Arc::clone(&sensor_mode),
                     Arc::clone(&telemetry),
                     Arc::clone(&exposure_timing),
                     Arc::clone(&regions),
+                    demand,
                 ) {
                     Ok(action) => action,
                     Err(error) => {
@@ -2542,19 +2806,27 @@ fn run() -> Result<(), String> {
                             return Err(error);
                         }
                         eprintln!("raw tile client ended: {error}");
-                        continue;
+                        return Ok(true);
                     }
                 };
                 match action {
                     ClientAction::Continue => {}
                     ClientAction::Shutdown => {
                         eprintln!("graceful custom RAW camera shutdown requested");
-                        return Ok(());
+                        return Ok(false);
                     }
                     ClientAction::SensorMode {
                         mut stream,
                         config: next,
                     } => {
+                        let _hardware=demand.hardware.write().map_err(|_|"hardware transition lock poisoned")?;
+                        if !binding.valid(){return Ok(true);}
+                        if demand.motion_enabled() && (next.sensor_binning!=base_config.sensor_binning || next.sensor_scale!=base_config.sensor_scale || next.sensor_fps!=base_config.sensor_fps || next.frame_length<base_config.frame_length) {
+                            stream.write_all(b"ERR disable motion before changing sensor readout timing\n").ok();return Ok(true);
+                        }
+                        if let Err(error)=demand.check_geometry(Some(motion_geometry(&next))) {
+                            writeln!(stream,"ERR {error}").ok();return Ok(true);
+                        }
                         let previous = base_config.clone();
                         let transition = apply_sensor_transition(
                             graph.as_mut().ok_or("camera graph unavailable")?,
@@ -2564,7 +2836,15 @@ fn run() -> Result<(), String> {
                         match transition {
                             Ok(transition) => {
                                 let applied = SensorMode::from_config(&next);
-                                base_config = next;
+                                let measured=measured_geometry(graph.as_mut().ok_or("camera graph unavailable")?,&next)?;
+                                if let Err(error)=demand.check_geometry(Some(measured)) {
+                                    apply_sensor_config(graph.as_mut().ok_or("camera graph unavailable")?,&previous)?;
+                                    writeln!(stream,"ERR measured sensor rate exceeded motion budget: {error}").ok();
+                                    return Ok(true);
+                                }
+                                demand.geometry_applied(measured);
+                                *base_config = next;
+                                exposure_timing.store(ExposureTiming::from_config(base_config).pack(),Ordering::Relaxed);
                                 if let Ok(mut mode) = sensor_mode.lock() {
                                     *mode = applied;
                                 }
@@ -2624,6 +2904,9 @@ fn run() -> Result<(), String> {
                         sensor_scaled,
                         format,
                     } => {
+                        let _hardware=demand.hardware.write().map_err(|_|"hardware transition lock poisoned")?;
+                        if !binding.valid(){return Ok(true);}
+                        if demand.motion_enabled(){stream.write_all(b"ERR disable motion before transient coarse capture\n").ok();return Ok(true);}
                         let live_timing =
                             ExposureTiming::unpack(exposure_timing.load(Ordering::Relaxed));
                         let mut live_fine_config = base_config.clone();
@@ -2715,11 +2998,7 @@ fn run() -> Result<(), String> {
                         }
                     }
                 }
-            }
-            Err(error) => eprintln!("accept failed: {error}"),
-        }
-    }
-    Ok(())
+    Ok(true)
 }
 
 fn validate_absolute_eye_rois(
@@ -2761,22 +3040,11 @@ fn serve_vcm_control(
     telemetry: Arc<Mutex<CameraTelemetry>>,
     exposure_timing: Arc<AtomicU32>,
     regions: Arc<Mutex<RegionControl>>,
+    demand: Arc<demand::Demand>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(address)
         .map_err(|error| format!("bind VCM control {address}: {error}"))?;
-    let mut vcm = Vcm::open()?;
-    let mut sensor = Sensor::open(4, 4, 1, 1)?;
-    let mut last_mode = *sensor_mode.lock().map_err(|_| "sensor mode poisoned")?;
-    let mut frame_length = if last_mode.binning == 1 {
-        FINE_FRAME_LENGTH
-    } else {
-        COARSE_FRAME_LENGTH
-    };
-    let mut exposure = if last_mode.binning == 1 {
-        FINE_EXPOSURE
-    } else {
-        1200
-    };
+    let mut hardware:Option<(Vcm,Sensor)>=None;
     eprintln!("direct DW9738/GT9778 VCM control listening on {address}");
     for connection in listener.incoming() {
         let mut stream = match connection {
@@ -2795,6 +3063,14 @@ fn serve_vcm_control(
             }
         };
         let mut reader = BufReader::new(reader_stream);
+        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let mut prelude=String::new();
+        if Read::by_ref(&mut reader).take(513).read_line(&mut prelude).is_err() || prelude.len()>512 || !prelude.ends_with('\n') {continue;}
+        let binding=match demand.authenticate(&stream,&prelude) {
+            Ok(binding)=>binding,
+            Err(_)=>{stream.write_all(b"ERR current control lease required\n").ok();continue;}
+        };
+        if stream.write_all(b"OK LEASE\n").is_err(){continue;}
         loop {
             let mut line = String::new();
             stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
@@ -2814,43 +3090,25 @@ fn serve_vcm_control(
                     .ok();
                 break;
             }
+            let _hardware=demand.hardware.read().map_err(|_|"hardware control lock poisoned")?;
+            if !binding.valid() || !demand.ready(){stream.write_all(b"ERR current ready control lease required\n").ok();break;}
+            if line.trim()=="PING" {stream.write_all(b"OK PONG\n").ok();break;}
+            if hardware.is_none(){hardware=Some((Vcm::open()?,Sensor::open(4,4,1,1)?));}
+            let (vcm,sensor)=hardware.as_mut().unwrap();
             let command_started = Instant::now();
             let current_mode = *sensor_mode.lock().map_err(|_| "sensor mode poisoned")?;
-            // A live origin change does not change integration timing.
-            if current_mode.binning != last_mode.binning
-                || current_mode.physical_width != last_mode.physical_width
-                || current_mode.physical_height != last_mode.physical_height
-            {
-                last_mode = current_mode;
-                frame_length = if last_mode.binning == 1 {
-                    FINE_FRAME_LENGTH
-                } else {
-                    2800
-                };
-                exposure = if last_mode.binning == 1 {
-                    FINE_EXPOSURE
-                } else {
-                    1200
-                };
-                exposure_timing.store(
-                    ExposureTiming {
-                        frame_length,
-                        coarse_lines: exposure,
-                    }
-                    .pack(),
-                    Ordering::Relaxed,
-                );
-            }
-            let minimum_frame_length = if current_mode.binning == 1 {
+            let live_timing=ExposureTiming::unpack(exposure_timing.load(Ordering::Relaxed));
+            let mut frame_length=live_timing.frame_length;
+            let mut exposure=live_timing.coarse_lines;
+            let minimum_frame_length = if demand.motion_enabled() {
+                frame_length
+            } else if current_mode.binning == 1 {
                 FINE_FRAME_LENGTH
             } else {
                 2800
             };
-            let gain = if current_mode.binning == 1 {
-                FINE_GAIN
-            } else {
-                256
-            };
+            // Preserve the sensor's current analogue gain across exposure changes.
+            let gain=((sensor.read_register(0x0204)? as u16)<<8) | sensor.read_register(0x0205)? as u16;
             let fields = line.split_whitespace().collect::<Vec<_>>();
             // Serialize sensor group-hold writes with region transactions.
             let _exposure_guard = if fields
@@ -2863,13 +3121,6 @@ fn serve_vcm_control(
             };
             let acquisition_mutation = current_mode.binning != 1
                 && match fields.as_slice() {
-                    [focus, action, ..]
-                        if focus.eq_ignore_ascii_case("FOCUS")
-                            && (action.eq_ignore_ascii_case("SET")
-                                || action.eq_ignore_ascii_case("STEP")) =>
-                    {
-                        true
-                    }
                     [roi, set, ..]
                         if roi.eq_ignore_ascii_case("ROI") && set.eq_ignore_ascii_case("SET") =>
                     {
@@ -2888,7 +3139,7 @@ fn serve_vcm_control(
             let response = if legacy_roi_during_regions {
                 "ERR use REGION SET during region streaming\n".to_string()
             } else if acquisition_mutation {
-                "ERR focus and eye-ROI changes are disabled in binned acquisition mode\n"
+                "ERR eye-ROI changes are disabled in binned acquisition mode\n"
                     .to_string()
             } else {
                 match fields.as_slice() {
@@ -2978,6 +3229,7 @@ fn serve_vcm_control(
                             let next_frame_length = minimum_frame_length.max(next.saturating_add(1));
                             match sensor.set_exposure(next_frame_length, next, gain) {
                                 Ok(()) => {
+                                    demand.exposure_changed(frame_length,next_frame_length);
                                     exposure = next;
                                     frame_length = next_frame_length;
                                     exposure_timing.store(
@@ -3007,6 +3259,7 @@ fn serve_vcm_control(
                             let next_frame_length = minimum_frame_length.max(next.saturating_add(1));
                             match sensor.set_exposure(next_frame_length, next, gain) {
                                 Ok(()) => {
+                                    demand.exposure_changed(frame_length,next_frame_length);
                                     exposure = next;
                                     frame_length = next_frame_length;
                                     exposure_timing.store(
@@ -3105,30 +3358,22 @@ fn serve_vcm_control(
 fn serve_client(
     graph: &mut Graph,
     mut stream: TcpStream,
+    first_command:String,
     config: &mut Config,
     live_eye_roi: Arc<Mutex<Option<LiveEyeRoi>>>,
     sensor_mode: Arc<Mutex<SensorMode>>,
     telemetry: Arc<Mutex<CameraTelemetry>>,
     exposure_timing: Arc<AtomicU32>,
     regions: Arc<Mutex<RegionControl>>,
+    demand: &Arc<demand::Demand>,
 ) -> Result<ClientAction, String> {
     let peer = stream.peer_addr().ok();
     stream
         .set_nodelay(true)
         .map_err(|e| format!("set TCP_NODELAY: {e}"))?;
-    let reader_stream = stream
-        .try_clone()
-        .map_err(|e| format!("clone client stream: {e}"))?;
-    let mut reader = BufReader::new(reader_stream);
-    eprintln!("raw tile client connected: {peer:?}");
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read command: {e}"))?;
-        if read == 0 {
-            break;
-        }
+    stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e|e.to_string())?;
+    let mut first_command=Some(first_command);
+    while let Some(line)=first_command.take() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.is_empty() {
             continue;
@@ -3207,6 +3452,8 @@ fn serve_client(
             return Ok(ClientAction::Shutdown);
         }
         if fields[0].eq_ignore_ascii_case("CAPTURE_SCAN") && fields.len() == 4 {
+            let _hardware=demand.hardware.write().map_err(|_|"hardware transition lock poisoned")?;
+            if demand.motion_enabled(){stream.write_all(b"ERR disable motion before transient scan\n").ok();return Ok(ClientAction::Continue);}
             let sequence = parse::<u64>(fields[1], "sequence")?;
             let output_width = parse::<u32>(fields[2], "scan thumbnail width")?;
             let output_height = parse::<u32>(fields[3], "scan thumbnail height")?;
@@ -4289,6 +4536,23 @@ fn capture_full_sensor_scan_thumbnail(
     }
 }
 
+// A sparse 3x3 grid of Bayer cells per output pixel reduces dark-scene noise
+// and sampling aliasing without scanning the full three-megapixel source.
+fn presence_thumbnail(frame:&RawFrame,width:u32,height:u32)->Result<Vec<u8>,String> {
+    if width<128 || height<96 {return Err("presence source is too small".into());}
+    let mut output=Vec::with_capacity(64*48*2);
+    for y in 0..48usize {for x in 0..64usize {
+        let mut sum=0u32;
+        for gy in 0..3usize {for gx in 0..3usize {
+            let sx=(((x*6+2*gx+1)*width as usize/(64*6)).min(width as usize-2)) & !1;
+            let sy=(((y*6+2*gy+1)*height as usize/(48*6)).min(height as usize-2)) & !1;
+            for dy in 0..2 {for dx in 0..2 {sum+=packed_raw10_pixel(frame,sx+dx,sy+dy) as u32;}}
+        }}
+        output.extend_from_slice(&((sum/36) as u16).to_le_bytes());
+    }}
+    Ok(output)
+}
+
 fn downsample_raw10_gray(
     frame: &RawFrame,
     width: u32,
@@ -5269,6 +5533,27 @@ mod tests {
     }
 
     #[test]
+    fn presence_preserves_working_gain_and_physical_integration_time() {
+        let base=Config::default();let coarse=presence_config(&base).unwrap();
+        assert_eq!(coarse.gain,base.gain);
+        let fine_clocks=u64::from(base.coarse)*u64::from(FINE_LINE_LENGTH);
+        let coarse_clocks=u64::from(coarse.coarse)*u64::from(COARSE_LINE_LENGTH);
+        assert!(fine_clocks.abs_diff(coarse_clocks)<=u64::from(COARSE_LINE_LENGTH)/2);
+        assert_eq!((coarse.tile_width,coarse.tile_height),(2000,1500));
+    }
+    #[test]
+    fn presence_sample_averages_bayer_cells_without_losing_native_codes() {
+        let width=128usize;let height=96usize;let mut bytes=Vec::new();
+        for y in 0..height {for _ in (0..width).step_by(4) {
+            push_raw10_group(&mut bytes,if y%2==0 {[60,64,60,64]} else {[68,72,68,72]});
+        }}
+        let frame=RawFrame{bytes,stride:(width/4*5) as u32,timestamp_ns:1};
+        let sample=presence_thumbnail(&frame,width as u32,height as u32).unwrap();
+        assert_eq!(sample.len(),64*48*2);
+        assert!(sample.chunks_exact(2).all(|v|u16::from_le_bytes([v[0],v[1]])==66));
+    }
+
+    #[test]
     fn raw10_thumbnail_resize_preserves_bayer_phase_and_native_samples() {
         let width = 8usize;
         let height = 4usize;
@@ -5345,4 +5630,23 @@ mod tests {
         assert_eq!(vcm_settle_duration(0, 1023), Duration::from_millis(505));
         assert_eq!(vcm_settle_duration(1023, 0), Duration::from_millis(505));
     }
+    #[test]
+    fn resident_presence_zoom_preserves_exposure_gain_and_rate() {
+        let fine=Config{gain:994,sensor_fps:10,..Config::default()};
+        let coarse=presence_config(&fine).unwrap();
+        let zoom=sensor_crop_config(&coarse,400,300,7200,5400,4).unwrap();
+        assert_eq!((zoom.tile_width,zoom.tile_height),(1800,1350));
+        assert_eq!((zoom.frame_length,zoom.coarse,zoom.gain,zoom.sensor_fps),
+            (coarse.frame_length,coarse.coarse,coarse.gain,coarse.sensor_fps));
+    }
+
+    #[test]
+    fn measured_sensor_cadence_cannot_underreport_high_rate_or_replay() {
+        assert_eq!(measured_fps([1,100_000_001,200_000_001],10).unwrap(),10);
+        assert_eq!(measured_fps([1,40_000_001,80_000_001],10).unwrap(),25);
+        assert_eq!(measured_fps([1,100_000_001,250_000_001],15).unwrap(),15);
+        assert!(measured_fps([1,1,2],10).is_err());
+        assert!(measured_fps([2,1,3],10).is_err());
+    }
+
 }

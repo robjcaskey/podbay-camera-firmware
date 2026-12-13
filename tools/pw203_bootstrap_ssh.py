@@ -145,9 +145,22 @@ def preflight_normal_uvc(args: argparse.Namespace) -> None:
         timeout=args.uvc_query_seconds,
     )
     if owner.returncode == 0:
-        detail = " ".join((owner.stdout + " " + owner.stderr).split())
-        raise RuntimeError(f"refusing USB mode switch: {args.video_device} is owned ({detail})")
-    if owner.returncode != 1:
+        # Background presence readers (Throne) and the udev uvcdynctrl helper may hold the stock node: they simply lose
+        # the camera for the ~20 s switch and Podbay then appears as a separate network camera. Any other owner (a video
+        # call, a capture tool) still refuses the switch.
+        pids = [int(t) for t in owner.stdout.split() if t.isdigit()]
+        names = {}
+        for pid in pids:
+            try:
+                names[pid] = Path(f"/proc/{pid}/comm").read_text().strip()
+            except OSError:
+                names[pid] = "?"
+        blocking = {pid: name for pid, name in names.items() if name not in args.replaceable_owner}
+        if blocking or not pids:
+            detail = " ".join((owner.stdout + " " + owner.stderr).split())
+            raise RuntimeError(f"refusing USB mode switch: {args.video_device} is owned ({detail}; {blocking})")
+        print(f"note: {args.video_device} held by replaceable background reader(s) {names}; they lose the camera during the switch")
+    elif owner.returncode != 1:
         raise RuntimeError(
             f"cannot establish ownership state for {args.video_device}: "
             f"fuser exit {owner.returncode}"
@@ -168,6 +181,25 @@ def preflight_normal_uvc(args: argparse.Namespace) -> None:
     if query.returncode:
         detail = query.stderr.strip() or query.stdout.strip() or "no diagnostic"
         raise RuntimeError(f"refusing USB mode switch: stock UVC query failed: {detail}")
+
+
+def detach_uvc_streams(args: argparse.Namespace) -> None:
+    """Unbind uvcvideo from the camera's video interfaces before the vendor handshake.
+
+    A background reader (Throne) streaming over UVC makes the vendor control handshake return short responses and
+    wedges the camera's USB control path until power is removed. Unbinding ends every stream exactly like an unplug,
+    without involving the reader; the mode switch re-enumerates the device anyway."""
+    node = Path(args.video_device).resolve().name
+    device = Path(f"/sys/class/video4linux/{node}/device").resolve()      # the UVC interface, e.g. 1-6:1.0
+    usb = device.parent
+    interfaces = sorted(p.name for p in usb.glob(f"{usb.name}:*")
+                        if (p / "driver").exists() and (p / "driver").resolve().name == "uvcvideo")
+    for name in interfaces:
+        subprocess.run(privileged(args, ["sh", "-c", f"echo {name} > /sys/bus/usb/drivers/uvcvideo/unbind"]),
+                       check=True, timeout=10)
+    if interfaces:
+        print(f"detached uvcvideo from {', '.join(interfaces)}; settling before the handshake")
+        time.sleep(1.5)
 
 
 def request_json(method: str, url: str, body: bytes | None = None, timeout: float = 5.0) -> dict:
@@ -308,7 +340,11 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--host-ip", default="192.168.88.20")
     result.add_argument("--prefix-length", type=int, default=24)
     result.add_argument("--http-port", type=int, default=10086)
-    result.add_argument("--video-device", default="/dev/video0")
+    stable = Path("/dev/v4l/by-id/usb-Remo_Tech_Co.__Ltd._OBSBOT_Meet_2-video-index0")
+    # the stable by-id node survives re-enumeration (the kernel number moves when a stale holder keeps the old node)
+    result.add_argument("--video-device", default=str(stable) if stable.exists() else "/dev/video0")
+    result.add_argument("--replaceable-owner", action="append", default=["throne-presence", "uvcdynctrl"],
+                        help="process name allowed to hold the stock UVC node during the switch (repeatable)")
     result.add_argument("--uvc-query-seconds", type=float, default=5.0)
     result.add_argument("--interface")
     result.add_argument("--public-key", type=Path, default=Path("~/.ssh/id_ed25519.pub"))
@@ -367,6 +403,7 @@ def main() -> int:
             if len(candidates) > 1:
                 raise RuntimeError("multiple matching USB Ethernet interfaces; pass --interface")
             preflight_normal_uvc(args)
+            detach_uvc_streams(args)
             switch_to_network(args)
             interface = wait_for_interface(args.wait_interface_seconds)
         interface = configure_selected_interface(args, interface)
