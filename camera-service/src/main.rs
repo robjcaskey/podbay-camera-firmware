@@ -3,6 +3,8 @@ mod motion_budget;
 mod native_feed;
 mod demand;
 mod presence;
+mod frame_meta;
+use frame_meta::{BufferSample, CameraState, ExposureState, FrameMeta, ModeRegisters};
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::c_void;
@@ -15,6 +17,25 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// Exposure, focus and ladder state shared by the control and stream threads.
+static CAMERA_STATE: Mutex<CameraState> = Mutex::new(CameraState::new());
+// Line time per readout, measured on Rob's PW203 on 2026-12-13 from frame
+// intervals at fixed frame lengths (docs/PROTOCOL.md, "Line time"): 1x1 band
+// median 34.05 us/line over 1446 intervals at frame length 700; 4x4 readout
+// 113.66 ms per frame at frame length 15661 (100 frames).
+const FINE_LINE_TIME_NS: u32 = 34_049;
+const COARSE_LINE_TIME_NS: u32 = 7_258;
+// Releases later than a band readout minus this margin after a prompt
+// dequeue are deferred to the next frame (see Sensor::avoid_late_release).
+// The earliest late release measured was 19.17 ms with a 19.60 ms readout.
+const LATE_RELEASE_MARGIN: Duration = Duration::from_micros(2_000);
+// SMIA COARSE_INTEGRATION_TIME_MAX_MARGIN (0x1006) as the IMX582 reports it.
+const SENSOR_INTEGRATION_MARGIN_LINES: u16 = 48;
+
+fn wall_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
+}
 
 const SENSOR_WIDTH: u32 = 8000;
 const SENSOR_HEIGHT: u32 = 6000;
@@ -367,6 +388,9 @@ impl Vcm {
         thread::sleep(Duration::from_millis(1));
         vcm.last_position = vcm.read_position().ok();
         vcm.target_position = vcm.last_position;
+        if let Ok(mut state) = CAMERA_STATE.lock() {
+            state.focus_target = vcm.target_position;
+        }
         eprintln!("VCM active: GT97xx id=0x{chip_id:02x} control=0x02");
         Ok(vcm)
     }
@@ -459,6 +483,11 @@ impl Vcm {
         self.target_position = Some(position);
         self.generation = self.generation.wrapping_add(1);
         self.settle_deadline = Some(Instant::now() + vcm_settle_duration(from, position));
+        if let Ok(mut state) = CAMERA_STATE.lock() {
+            state.focus_target = Some(position);
+            state.focus_counter = state.focus_counter.wrapping_add(1) & !frame_meta::FOCUS_SETTLED_BIT;
+            state.focus_deadline = self.settle_deadline;
+        }
         Ok(self.read_position().unwrap_or(position))
     }
 
@@ -1338,7 +1367,87 @@ impl Sensor {
     }
 
     fn set_exposure(&mut self, frame_length: u16, coarse: u16, gain: u16) -> Result<(), String> {
+        self.set_exposure_with(frame_length, coarse, gain, 0)
+    }
+
+    /// Write frame length, coarse integration and analogue gain under one
+    /// group hold, then record the release against the sensor frame counter
+    /// so streamed frames can be stamped with the values in effect.
+    fn set_exposure_with(&mut self, frame_length: u16, coarse: u16, gain: u16, ladder_equivalent: u16) -> Result<(), String> {
         let coarse = coarse.clamp(1, frame_length.saturating_sub(1));
+        self.avoid_late_release();
+        let result = self.write_exposure_group(frame_length, coarse, gain);
+        if result.is_ok() {
+            let release_frame = self.read_register(0x0005).ok();
+            let released = Instant::now();
+            let phase = CAMERA_STATE.lock().ok().and_then(|state| state.last_fresh_dequeue).map(|(at, frame, _)| (released.saturating_duration_since(at).as_micros(), frame));
+            eprintln!(
+                "exposure release: lines={coarse} frame_length={frame_length} gain={gain} sensor_frame={release_frame:?} since_fresh_dequeue_us={phase:?}"
+            );
+            if let Ok(mut state) = CAMERA_STATE.lock() {
+                let counter = state.exposure_counter;
+                state.exposure.released(
+                    ExposureState { counter, lines: coarse, frame_length, gain, ladder_equivalent },
+                    release_frame,
+                    released,
+                );
+            }
+        }
+        result
+    }
+
+    /// A release late in the frame takes one frame longer to latch.
+    /// Measured 2026-12-13 with the 8000x576 band: latch 3 for releases up to
+    /// 19.0 ms after a prompt dequeue, 4 from 19.2 ms (frame length 1001) and
+    /// 20.2 ms (frame length 700) until the frame counter advances. While an
+    /// opted-in stream supplies the frame phase, wait out that window so the
+    /// latch is always EXPOSURE_LATCH_FRAMES after the counter read.
+    fn avoid_late_release(&mut self) {
+        let Some((dequeued, frame, late_after, period)) = CAMERA_STATE.lock().ok().and_then(|state| {
+            let (at, frame, late_after) = state.last_fresh_dequeue?;
+            let lines = state.exposure.latest()?.frame_length;
+            let line_ns = if self.binning == 1 { FINE_LINE_TIME_NS } else { COARSE_LINE_TIME_NS };
+            Some((at, frame, late_after, Duration::from_nanos(u64::from(lines) * u64::from(line_ns))))
+        }) else {
+            return;
+        };
+        let elapsed = dequeued.elapsed();
+        if elapsed < late_after || elapsed >= period + period / 2 {
+            return;
+        }
+        let deadline = dequeued + period + Duration::from_millis(2);
+        while Instant::now() < deadline {
+            if self.read_register(0x0005).is_ok_and(|counter| counter != frame) {
+                return;
+            }
+            thread::sleep(Duration::from_micros(500));
+        }
+    }
+
+    fn read_register_u16(&mut self, register: u16) -> Result<u16, String> {
+        Ok((u16::from(self.read_register(register)?) << 8) | u16::from(self.read_register(register + 1)?))
+    }
+
+    /// Read-only registers stamped into every v2 header of this mode: SMIA
+    /// DATA_PEDESTAL 0x0008, DIGITAL_GAIN_GREENR 0x020E and the correction
+    /// enables 0x0B04/0x0B05/0x0B06/0x0B08 (smiapp-reg-defs.h in the pinned
+    /// Infinity6C kernel tree). Podbay never writes them.
+    fn mode_registers(&mut self) -> ModeRegisters {
+        let correction = [0x0b04u16, 0x0b05, 0x0b06, 0x0b08]
+            .iter()
+            .enumerate()
+            .map(|(bit, &register)| self.read_register(register).map(|v| u16::from(v & 1) << bit))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+            .map(|bits| bits.into_iter().fold(0, |a, b| a | b));
+        ModeRegisters {
+            black_level: self.read_register_u16(0x0008).ok(),
+            digital_gain: self.read_register_u16(0x020e).ok(),
+            correction_state: correction,
+        }
+    }
+
+    fn write_exposure_group(&mut self, frame_length: u16, coarse: u16, gain: u16) -> Result<(), String> {
         self.write_register(0x0104, 0x01)?;
         let result = (|| {
             self.write_register(0x0340, (frame_length >> 8) as u8)?;
@@ -1511,6 +1620,24 @@ impl Sensor {
         self.height = config.tile_height;
         self.binning = config.sensor_binning;
         self.scale = config.sensor_scale;
+        if let Ok(mut state) = CAMERA_STATE.lock() {
+            // A geometry retune writes the mode's exposure; when that differs
+            // from what was in effect it is a new exposure and gets a new count.
+            let changed = state.exposure.latest().is_none_or(|latest| {
+                (latest.lines, latest.frame_length, latest.gain) != (coarse, config.frame_length, config.gain)
+            });
+            if changed {
+                state.exposure_counter += 1;
+            }
+            let counter = state.exposure_counter;
+            state.exposure.programmed(ExposureState {
+                counter,
+                lines: coarse,
+                frame_length: config.frame_length,
+                gain: config.gain,
+                ladder_equivalent: 0,
+            });
+        }
         Ok(())
     }
 
@@ -1523,12 +1650,14 @@ struct RawFrame {
     bytes: Vec<u8>,
     stride: u32,
     timestamp_ns: u64,
+    sample: BufferSample,
 }
 
 struct RawEyeSet {
     payloads: [Vec<u8>; 2],
     context: Option<Vec<u8>>,
     timestamp_ns: u64,
+    sample: BufferSample,
     sensor_wait: Duration,
     roi_slice: Duration,
     context_build: Duration,
@@ -1551,6 +1680,12 @@ struct Graph {
     live_origin: bool,
     pixel_format: u32,
     metadata_logged: bool,
+    // Version-2 frame metadata: enabled only while an opted-in stream runs.
+    meta_enabled: bool,
+    mode_registers: ModeRegisters,
+    frame_counter: frame_meta::FrameCounter,
+    vcm_reader: Option<File>,
+    resolution: u8,
     origin_x: u32,
     origin_y: u32,
 }
@@ -1579,6 +1714,11 @@ impl Graph {
             live_origin: config.direct_full_raw,
             pixel_format: config.pixel_format,
             metadata_logged: false,
+            meta_enabled: false,
+            mode_registers: ModeRegisters::default(),
+            frame_counter: frame_meta::FrameCounter::default(),
+            vcm_reader: None,
+            resolution: config.sensor_resolution,
             origin_x: config.initial_x,
             origin_y: config.initial_y,
         };
@@ -1690,6 +1830,9 @@ impl Graph {
             .ok_or_else(|| "sensor is not open".to_string())?
             .prepare_geometry_live(config)?;
         let sensor_elapsed = sensor_started.elapsed();
+        if let Some(sensor) = self.sensor.as_mut() {
+            self.mode_registers = sensor.mode_registers();
+        }
 
         self.width = config.tile_width;
         self.height = config.tile_height;
@@ -1697,6 +1840,8 @@ impl Graph {
         self.live_origin = config.direct_full_raw && config.sensor_resolution != 1;
         self.pixel_format = config.pixel_format;
         self.metadata_logged = false;
+        self.resolution = config.sensor_resolution;
+        self.frame_counter = frame_meta::FrameCounter::default();
         self.origin_x = config.initial_x;
         self.origin_y = config.initial_y;
 
@@ -1827,6 +1972,8 @@ impl Graph {
         self.live_origin = config.direct_full_raw && config.sensor_resolution != 1;
         self.pixel_format = config.pixel_format;
         self.metadata_logged = false;
+        self.resolution = config.sensor_resolution;
+        self.frame_counter = frame_meta::FrameCounter::default();
         self.origin_x = config.initial_x;
         self.origin_y = config.initial_y;
 
@@ -1900,6 +2047,8 @@ impl Graph {
                 }
             }
         }
+        self.mode_registers = sensor.mode_registers();
+        eprintln!("sensor mode registers: {:?}", self.mode_registers);
         self.sensor = Some(sensor);
 
         let mut group = VifGroupAttr {
@@ -2000,6 +2149,147 @@ impl Graph {
         result.ok_or_else(|| "no raw frame acquired".to_string())
     }
 
+    /// Per-buffer sample for opted-in streams: the sensor frame counter
+    /// (SMIA 0x0005) read right after the dequeue. A buffer that arrived while
+    /// this thread was polling (`fresh`) belongs to the frame the counter
+    /// names; a buffer that was already waiting is taken as one frame older.
+    fn sample_buffer(&mut self, info: &[u32; 512], fresh: bool) -> BufferSample {
+        let dequeue_wall_ns = wall_ns();
+        let vif_sequence = info[5];
+        let counter = if self.meta_enabled {
+            self.sensor.as_mut().and_then(|sensor| sensor.read_register(0x0005).ok())
+        } else {
+            None
+        };
+        let sensor_frame = counter.map(|counter| if fresh { counter } else { frame_meta::counter_previous(counter) });
+        if let (true, Some(counter)) = (fresh, counter) {
+            if let Ok(mut state) = CAMERA_STATE.lock() {
+                // The late window opens a band readout after the dequeue.
+                let readout = Duration::from_nanos(u64::from(self.height) * u64::from(self.line_time_ns()));
+                state.last_fresh_dequeue = Some((Instant::now(), counter, readout.saturating_sub(LATE_RELEASE_MARGIN)));
+            }
+        }
+        let sensor_frame_count = sensor_frame.map(|frame| self.frame_counter.extend(frame));
+        BufferSample { vif_sequence, sensor_frame, sensor_frame_count, fresh, dequeue_wall_ns }
+    }
+
+    fn line_time_ns(&self) -> u32 {
+        match self.sensor.as_ref().map(|sensor| sensor.binning) {
+            Some(1) => FINE_LINE_TIME_NS,
+            _ => COARSE_LINE_TIME_NS,
+        }
+    }
+
+    fn read_focus(&mut self) -> Option<u16> {
+        if self.vcm_reader.is_none() {
+            self.vcm_reader = OpenOptions::new().read(true).write(true).open("/dev/i2c-1").ok();
+        }
+        let file = self.vcm_reader.as_ref()?;
+        let read = |register: u8| -> Option<u8> {
+            let mut register_buffer = [register];
+            let mut value = [0u8];
+            let mut messages = [
+                I2cMessage { address: VCM_I2C_ADDRESS, flags: 0, length: 1, buffer: register_buffer.as_mut_ptr() },
+                I2cMessage { address: VCM_I2C_ADDRESS, flags: I2C_M_RD, length: 1, buffer: value.as_mut_ptr() },
+            ];
+            let mut transaction = I2cTransaction { messages: messages.as_mut_ptr(), count: 2 };
+            (unsafe { ioctl(file.as_raw_fd(), I2C_RDWR, &mut transaction) } >= 0).then_some(value[0])
+        };
+        Some((u16::from(read(0x03)? & 0x03) << 8) | u16::from(read(0x04)?))
+    }
+
+    /// Version-2 metadata for one buffer, placed on the band's first row and
+    /// origin; `place_meta` moves it onto a packet's crop.
+    fn frame_meta(&mut self, sample: &BufferSample, region_generation: u32) -> FrameMeta {
+        use frame_meta::*;
+        let now = Instant::now();
+        let line_time_ns = self.line_time_ns();
+        let focus_readback = self.read_focus();
+        let (exposure, pending, ladder, focus_target, focus_counter, focus_deadline) = {
+            let mut state = CAMERA_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (exposure, pending) = match sample.sensor_frame {
+                Some(frame) => state.exposure.in_effect(frame, now).unwrap_or_default(),
+                None => (state.exposure.latest().unwrap_or_default(), false),
+            };
+            (exposure, pending, state.ladder, state.focus_target, state.focus_counter, state.focus_deadline)
+        };
+        let mut flags = if sample.fresh && sample.sensor_frame.is_some() { FLAG_FRAME_COUNTER_FROM_HARDWARE } else { 0 };
+        if pending {
+            flags |= FLAG_EXPOSURE_PENDING;
+        }
+        if ladder {
+            flags |= FLAG_LADDER;
+        }
+        let registers = self.mode_registers;
+        if registers.black_level.is_some() {
+            flags |= FLAG_BLACK_LEVEL_FROM_SENSOR;
+        }
+        if registers.digital_gain.is_some() {
+            flags |= FLAG_DIGITAL_GAIN_FROM_SENSOR;
+        }
+        if registers.correction_state.is_some() {
+            flags |= FLAG_CORRECTION_FROM_SENSOR;
+        }
+        let focus_target = focus_target.or(focus_readback).unwrap_or(0);
+        let readback = match focus_readback {
+            Some(value) => {
+                flags |= FLAG_FOCUS_FROM_VCM;
+                value
+            }
+            None => focus_target,
+        };
+        let settled = focus_deadline.is_none_or(|deadline| now >= deadline) && readback == focus_target;
+        let line = u64::from(line_time_ns);
+        // Worked out: a promptly dequeued buffer finished readout at its
+        // dequeue (less the frames it waited); row 0 was read a band height
+        // earlier and integrated for the exposure lines before that.
+        let waited_frames = u64::from(!sample.fresh);
+        let frame_end = sample
+            .dequeue_wall_ns
+            .saturating_sub(waited_frames * u64::from(exposure.frame_length.max(exposure.lines.saturating_add(SENSOR_INTEGRATION_MARGIN_LINES))) * line);
+        let exposure_start_ns = frame_end
+            .saturating_sub(u64::from(self.height) * line)
+            .saturating_sub(u64::from(exposure.lines) * line);
+        let (binning, scale) = self
+            .sensor
+            .as_ref()
+            .map(|sensor| (sensor.binning, sensor.scale))
+            .unwrap_or((0, 0));
+        FrameMeta {
+            flags,
+            exposure_counter: exposure.counter,
+            exposure_lines: exposure.lines,
+            // The sensor lengthens the frame to keep its integration margin
+            // (measured: exposure 1000 at frame length 1001 ran 35.65 ms frames).
+            frame_length: exposure.frame_length.max(exposure.lines.saturating_add(SENSOR_INTEGRATION_MARGIN_LINES)),
+            analogue_gain: exposure.gain,
+            digital_gain: registers.digital_gain.unwrap_or(0),
+            line_time_ns,
+            sensor_frame: sample.sensor_frame_count.unwrap_or(0),
+            exposure_start_ns,
+            focus_readback: readback,
+            focus_target,
+            focus_counter: (focus_counter & !FOCUS_SETTLED_BIT) | if settled { FOCUS_SETTLED_BIT } else { 0 },
+            black_level: registers.black_level.unwrap_or(0),
+            cfa_phase: cfa_phase(self.origin_x, self.origin_y),
+            region_generation,
+            readout_mode: readout_mode(binning, scale, self.resolution),
+            correction_state: registers.correction_state.unwrap_or(0),
+            ladder_equivalent: exposure.ladder_equivalent,
+        }
+    }
+
+    /// Move band metadata onto a crop at absolute (x, y): CFA phase and the
+    /// first row's exposure start.
+    fn place_meta(&self, meta: &FrameMeta, x: u32, y: u32) -> FrameMeta {
+        let rows = u64::from(y.saturating_sub(self.origin_y));
+        FrameMeta {
+            cfa_phase: frame_meta::cfa_phase(x, y),
+            exposure_start_ns: meta.exposure_start_ns + rows * u64::from(meta.line_time_ns),
+            ..*meta
+        }
+    }
+
     fn acquire_frame(&mut self) -> Result<RawFrame, String> {
         self.acquire_frame_with_timeout(self.frame_timeout)
     }
@@ -2008,6 +2298,7 @@ impl Graph {
         let start = Instant::now();
         let mut info = [0u32; 512];
         let mut handle = 0usize;
+        let mut polls = 0u32;
         let ret = loop {
             info.fill(0);
             let ret = unsafe {
@@ -2023,11 +2314,13 @@ impl Graph {
             if start.elapsed() >= timeout {
                 return Err(format!("raw frame timeout, last MI result {ret}"));
             }
+            polls += 1;
             thread::sleep(Duration::from_millis(2));
         };
         if ret != 0 {
             return Err(format!("MI_SYS_ChnOutputPortGetBuf failed: {ret}"));
         }
+        let sample = self.sample_buffer(&info, polls > 0);
 
         let info_bytes = unsafe {
             std::slice::from_raw_parts(info.as_ptr().cast::<u8>(), std::mem::size_of_val(&info))
@@ -2102,6 +2395,7 @@ impl Graph {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos() as u64,
+            sample,
         })
     }
 
@@ -2116,6 +2410,7 @@ impl Graph {
         let started = Instant::now();
         let mut info = [0u32; 512];
         let mut handle = 0usize;
+        let mut polls = 0u32;
         let ret = loop {
             info.fill(0);
             let ret = unsafe {
@@ -2131,12 +2426,14 @@ impl Graph {
             if started.elapsed() >= self.frame_timeout {
                 return Err(format!("raw eye frame timeout, last MI result {ret}"));
             }
+            polls += 1;
             thread::sleep(Duration::from_millis(2));
         };
         if ret != 0 {
             return Err(format!("MI_SYS_ChnOutputPortGetBuf failed: {ret}"));
         }
         let sensor_wait = started.elapsed();
+        let sample = self.sample_buffer(&info, polls > 0);
 
         let info_bytes = unsafe {
             std::slice::from_raw_parts(info.as_ptr().cast::<u8>(), std::mem::size_of_val(&info))
@@ -2285,6 +2582,7 @@ impl Graph {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos() as u64,
+            sample,
             sensor_wait,
             roi_slice,
             context_build,
@@ -2622,6 +2920,8 @@ fn run() -> Result<(), String> {
             motion.reset_baseline();
             let generation=demand.snapshot().2;
             demand.applied(Mode::None,generation,None,false);
+            // The exposure ladder is lease-scoped: every new owner starts direct.
+            CAMERA_STATE.lock().map_err(|_|"camera state poisoned")?.ladder=false;
             demand.grant_at_quiescent_boundary().map_err(|e|e.to_string())?;
             attempted=None;
         }
@@ -2786,7 +3086,7 @@ fn dispatch_data(graph: &mut Option<Graph>, stream: TcpStream, command: String,
     sensor_mode: &Arc<Mutex<SensorMode>>, telemetry: &Arc<Mutex<CameraTelemetry>>,
     exposure_timing: &Arc<AtomicU32>, regions: &Arc<Mutex<RegionControl>>,
     demand: &Arc<demand::Demand>, binding: &demand::Binding) -> Result<bool,String> {
-                let action = match serve_client(
+                let served = serve_client(
                     graph.as_mut().ok_or("camera graph unavailable")?,
                     stream,
                     command,
@@ -2797,7 +3097,11 @@ fn dispatch_data(graph: &mut Option<Graph>, stream: TcpStream, command: String,
                     Arc::clone(&exposure_timing),
                     Arc::clone(&regions),
                     demand,
-                ) {
+                );
+                if let Some(graph) = graph.as_mut() {
+                    graph.meta_enabled = false;
+                }
+                let action = match served {
                     Ok(action) => action,
                     Err(error) => {
                         let mut state = regions.lock().map_err(|_| "region state poisoned")?;
@@ -3110,6 +3414,13 @@ fn serve_vcm_control(
             // Preserve the sensor's current analogue gain across exposure changes.
             let gain=((sensor.read_register(0x0204)? as u16)<<8) | sensor.read_register(0x0205)? as u16;
             let fields = line.split_whitespace().collect::<Vec<_>>();
+            // Equivalent lines at the ladder reference gain for real (lines, gain).
+            let ladder_equivalent_of = |lines: u16, gain: u16| -> u16 {
+                (f64::from(lines) * frame_meta::analogue_gain(gain)
+                    / frame_meta::analogue_gain(frame_meta::LADDER_REFERENCE_GAIN_CODE))
+                .round()
+                .clamp(1.0, f64::from(u16::MAX - 1)) as u16
+            };
             // Serialize sensor group-hold writes with region transactions.
             let _exposure_guard = if fields
                 .first()
@@ -3217,66 +3528,69 @@ fn serve_vcm_control(
                     if exposure_command.eq_ignore_ascii_case("EXPOSURE")
                         && get.eq_ignore_ascii_case("GET") =>
                 {
-                    format!("EXPOSURE {exposure} FRAME_LENGTH {frame_length}\n")
-                }
-                [exposure_command, set, value]
-                    if exposure_command.eq_ignore_ascii_case("EXPOSURE")
-                        && set.eq_ignore_ascii_case("SET") =>
-                {
-                    match value.parse::<u16>() {
-                        Ok(requested) => {
-                            let next = requested.clamp(1, u16::MAX - 1);
-                            let next_frame_length = minimum_frame_length.max(next.saturating_add(1));
-                            match sensor.set_exposure(next_frame_length, next, gain) {
-                                Ok(()) => {
-                                    demand.exposure_changed(frame_length,next_frame_length);
-                                    exposure = next;
-                                    frame_length = next_frame_length;
-                                    exposure_timing.store(
-                                        ExposureTiming {
-                                            frame_length,
-                                            coarse_lines: exposure,
-                                        }
-                                        .pack(),
-                                        Ordering::Relaxed,
-                                    );
-                                    format!("OK EXPOSURE {exposure} FRAME_LENGTH {frame_length}\n")
-                                }
-                                Err(error) => format!("ERR {error}\n"),
-                            }
-                        }
-                        Err(error) => format!("ERR invalid exposure: {error}\n"),
+                    let ladder = CAMERA_STATE.lock().map_err(|_| "camera state poisoned")?.ladder;
+                    if ladder {
+                        let equivalent = ladder_equivalent_of(exposure, gain);
+                        format!("EXPOSURE {equivalent} FRAME_LENGTH {frame_length} REAL_LINES {exposure} REAL_GAIN {gain}\n")
+                    } else {
+                        format!("EXPOSURE {exposure} FRAME_LENGTH {frame_length}\n")
                     }
                 }
-                [exposure_command, step, value]
-                    if exposure_command.eq_ignore_ascii_case("EXPOSURE")
-                        && step.eq_ignore_ascii_case("STEP") =>
+                [mode_command, mode]
+                    if mode_command.eq_ignore_ascii_case("EXPOSURE_MODE")
+                        && (mode.eq_ignore_ascii_case("LADDER") || mode.eq_ignore_ascii_case("DIRECT")) =>
                 {
-                    match value.parse::<i32>() {
-                        Ok(delta) => {
-                            let next = (exposure as i64 + delta as i64)
-                                .clamp(1, (u16::MAX - 1) as i64) as u16;
-                            let next_frame_length = minimum_frame_length.max(next.saturating_add(1));
-                            match sensor.set_exposure(next_frame_length, next, gain) {
-                                Ok(()) => {
-                                    demand.exposure_changed(frame_length,next_frame_length);
-                                    exposure = next;
-                                    frame_length = next_frame_length;
-                                    exposure_timing.store(
-                                        ExposureTiming {
-                                            frame_length,
-                                            coarse_lines: exposure,
-                                        }
-                                        .pack(),
-                                        Ordering::Relaxed,
-                                    );
-                                    format!("OK EXPOSURE {exposure} FRAME_LENGTH {frame_length}\n")
-                                }
-                                Err(error) => format!("ERR {error}\n"),
-                            }
+                    let ladder = mode.eq_ignore_ascii_case("LADDER");
+                    CAMERA_STATE.lock().map_err(|_| "camera state poisoned")?.ladder = ladder;
+                    format!("OK EXPOSURE_MODE {}\n", if ladder { "LADDER" } else { "DIRECT" })
+                }
+                [exposure_command, verb, value, gain_argument @ ..]
+                    if exposure_command.eq_ignore_ascii_case("EXPOSURE")
+                        && (verb.eq_ignore_ascii_case("SET") || verb.eq_ignore_ascii_case("STEP"))
+                        && gain_argument.len() <= 1 =>
+                {
+                    let step = verb.eq_ignore_ascii_case("STEP");
+                    let result = (|| -> Result<String, String> {
+                        let ladder = CAMERA_STATE.lock().map_err(|_| "camera state poisoned")?.ladder;
+                        let requested_gain = gain_argument
+                            .first()
+                            .map(|value| value.parse::<u16>().map_err(|e| format!("invalid analogue gain: {e}")))
+                            .transpose()?;
+                        if ladder && requested_gain.is_some() {
+                            return Err("ladder mode chooses the analogue gain".into());
                         }
-                        Err(error) => format!("ERR invalid exposure step: {error}\n"),
-                    }
+                        let current = if ladder { ladder_equivalent_of(exposure, gain) } else { exposure };
+                        let next = if step {
+                            let delta = value.parse::<i32>().map_err(|e| format!("invalid exposure step: {e}"))?;
+                            (current as i64 + delta as i64).clamp(1, (u16::MAX - 1) as i64) as u16
+                        } else {
+                            value.parse::<u16>().map_err(|e| format!("invalid exposure: {e}"))?.clamp(1, u16::MAX - 1)
+                        };
+                        let (lines, next_gain, margin) = if ladder {
+                            let (lines, code) = frame_meta::ladder_split(next);
+                            (lines, code, SENSOR_INTEGRATION_MARGIN_LINES)
+                        } else {
+                            (next, requested_gain.map(frame_meta::clamp_gain_code).unwrap_or(gain), 1)
+                        };
+                        let next_frame_length = minimum_frame_length.max(lines.saturating_add(margin));
+                        CAMERA_STATE.lock().map_err(|_| "camera state poisoned")?.exposure_counter += 1;
+                        sensor.set_exposure_with(next_frame_length, lines, next_gain, if ladder { next } else { 0 })?;
+                        demand.exposure_changed(frame_length, next_frame_length);
+                        exposure = lines;
+                        frame_length = next_frame_length;
+                        exposure_timing.store(
+                            ExposureTiming { frame_length, coarse_lines: exposure }.pack(),
+                            Ordering::Relaxed,
+                        );
+                        Ok(if ladder {
+                            format!("OK EXPOSURE {next} FRAME_LENGTH {frame_length} REAL_LINES {exposure} REAL_GAIN {next_gain}\n")
+                        } else if requested_gain.is_some() {
+                            format!("OK EXPOSURE {exposure} FRAME_LENGTH {frame_length} GAIN {next_gain}\n")
+                        } else {
+                            format!("OK EXPOSURE {exposure} FRAME_LENGTH {frame_length}\n")
+                        })
+                    })();
+                    result.unwrap_or_else(|error| format!("ERR {error}\n"))
                 }
                 [roi, set, left_x, left_y, right_x, right_y, eye_width, eye_height]
                     if roi.eq_ignore_ascii_case("ROI") && set.eq_ignore_ascii_case("SET") =>
@@ -3312,7 +3626,7 @@ fn serve_vcm_control(
                         Err(error) => format!("ERR invalid ROI coordinate: {error}\n"),
                     }
                 }
-                    _ => "ERR commands: PING | FOCUS GET|STATUS|SET|STEP | EXPOSURE GET|SET|STEP | ROI SET left_abs_x left_abs_y right_abs_x right_abs_y eye_width eye_height\n".to_string(),
+                    _ => "ERR commands: PING | FOCUS GET|STATUS|SET|STEP | EXPOSURE GET|SET|STEP [GAIN] | EXPOSURE_MODE LADDER|DIRECT | ROI SET left_abs_x left_abs_y right_abs_x right_abs_y eye_width eye_height\n".to_string(),
                 }
             };
             if fields
@@ -3355,6 +3669,21 @@ fn serve_vcm_control(
     Ok(())
 }
 
+/// Read one command line byte by byte so no following binary data is consumed.
+fn read_command_line(stream: &mut TcpStream) -> Result<String, String> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() <= 512 {
+        stream.read_exact(&mut byte).map_err(|e| format!("read command after FRAME_META: {e}"))?;
+        if byte[0] == b'\n' {
+            return String::from_utf8(line).map_err(|e| e.to_string());
+        }
+        line.push(byte[0]);
+    }
+    Err("command line after FRAME_META exceeds 512 bytes".into())
+}
+
 fn serve_client(
     graph: &mut Graph,
     mut stream: TcpStream,
@@ -3373,10 +3702,28 @@ fn serve_client(
         .map_err(|e| format!("set TCP_NODELAY: {e}"))?;
     stream.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e|e.to_string())?;
     let mut first_command=Some(first_command);
+    // `FRAME_META 1` upgrades this connection's frame packets to version 2.
+    let mut meta = false;
     while let Some(line)=first_command.take() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.is_empty() {
             continue;
+        }
+        if fields.as_slice() == ["FRAME_META", "1"] && !meta {
+            stream.write_all(b"OK FRAME_META 1\n").map_err(|e| e.to_string())?;
+            meta = true;
+            graph.meta_enabled = true;
+            graph.frame_counter = frame_meta::FrameCounter::default();
+            first_command = Some(read_command_line(&mut stream)?);
+            continue;
+        }
+        if meta
+            && !(fields[0] == "STREAM_EYES" || fields[0] == "STREAM_REGIONS" || fields[0] == "CAPTURE_CURRENT")
+        {
+            stream
+                .write_all(b"ERR FRAME_META applies to STREAM_EYES, STREAM_REGIONS and CAPTURE_CURRENT\n")
+                .map_err(|e| e.to_string())?;
+            break;
         }
         if fields[0].eq_ignore_ascii_case("QUIT") {
             break;
@@ -3591,6 +3938,8 @@ fn serve_client(
                         frame.bytes.len() as u32,
                         settle,
                     );
+                    let frame_meta = meta.then(|| graph.frame_meta(&frame.sample, 0));
+                    let header = frame_meta::header_bytes(&header, frame_meta.as_ref());
                     stream
                         .write_all(&header)
                         .and_then(|()| stream.write_all(&frame.bytes))
@@ -3756,6 +4105,7 @@ fn serve_client(
                 Arc::clone(&regions),
                 region_session,
                 mask,
+                meta,
             );
             regions
                 .lock()
@@ -3846,6 +4196,7 @@ fn stream_eye_rois(
     regions: Arc<Mutex<RegionControl>>,
     region_session: Option<u64>,
     mut mask: u32,
+    meta: bool,
 ) -> Result<(), String> {
     let mut mode = SensorMode::from_config(config);
     graph
@@ -3987,6 +4338,7 @@ fn stream_eye_rois(
         }
         last_frame_ready = Some(frame_ready);
         let timestamp_ns = frame.timestamp_ns;
+        let band_meta = meta.then(|| graph.frame_meta(&frame.sample, active.generation as u32));
         if let Some(session) = region_session {
             let (header, payload) = region_packet(
                 session,
@@ -3997,6 +4349,7 @@ fn stream_eye_rois(
                 timestamp_ns,
                 discarded,
             );
+            let header = frame_meta::header_bytes(&header, band_meta.as_ref());
             stream
                 .write_all(&header)
                 .and_then(|()| stream.write_all(&payload))
@@ -4014,6 +4367,7 @@ fn stream_eye_rois(
                 payload.len() as u32,
                 0,
             );
+            let header = frame_meta::header_bytes(&header, band_meta.as_ref());
             let write_started = Instant::now();
             stream
                 .write_all(&header)
@@ -4043,6 +4397,8 @@ fn stream_eye_rois(
                 active.eye_width / 4 * 5,
                 payload.len() as u32,
             );
+            let eye_meta = band_meta.map(|band| graph.place_meta(&band, absolute_x, absolute_y));
+            let header = frame_meta::header_bytes(&header, eye_meta.as_ref());
             let write_started = Instant::now();
             stream
                 .write_all(&header)
@@ -5508,6 +5864,7 @@ mod tests {
             bytes: vec![0; 8 * 10],
             stride: 10,
             timestamp_ns: 0,
+            sample: BufferSample::default(),
         };
         assert_eq!(downsample_raw10_gray(&frame, 8, 8, 3, 3).unwrap().len(), 18);
         assert_eq!(
@@ -5547,7 +5904,7 @@ mod tests {
         for y in 0..height {for _ in (0..width).step_by(4) {
             push_raw10_group(&mut bytes,if y%2==0 {[60,64,60,64]} else {[68,72,68,72]});
         }}
-        let frame=RawFrame{bytes,stride:(width/4*5) as u32,timestamp_ns:1};
+        let frame=RawFrame{bytes,stride:(width/4*5) as u32,timestamp_ns:1,sample:BufferSample::default()};
         let sample=presence_thumbnail(&frame,width as u32,height as u32).unwrap();
         assert_eq!(sample.len(),64*48*2);
         assert!(sample.chunks_exact(2).all(|v|u16::from_le_bytes([v[0],v[1]])==66));
@@ -5576,6 +5933,7 @@ mod tests {
             bytes: bytes.clone(),
             stride: stride as u32,
             timestamp_ns: 0,
+            sample: BufferSample::default(),
         };
 
         assert_eq!(resample_raw10_bayer(&frame, 8, 4, 8, 4).unwrap(), bytes,);
@@ -5602,6 +5960,7 @@ mod tests {
             bytes: vec![0; 8 * 10],
             stride: 10,
             timestamp_ns: 0,
+            sample: BufferSample::default(),
         };
         assert_eq!(
             downsample_raw10_tracking_context(&frame, 8, 8, 2, 2)
@@ -5615,6 +5974,7 @@ mod tests {
             bytes: vec![0; 12 * 15],
             stride: 15,
             timestamp_ns: 0,
+            sample: BufferSample::default(),
         };
         assert_eq!(
             downsample_raw10_tracking_context(&odd_scale, 12, 12, 4, 4)

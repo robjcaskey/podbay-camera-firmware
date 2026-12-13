@@ -552,6 +552,7 @@ fn serve_data(mut stream: TcpStream, d: Arc<Demand>, version: u32) -> io::Result
             "VERSION"=>stream.write_all(format!("OK CUSTOM_CAMERA {version}\n").as_bytes())?,
             "SESSION_CAPS"=>stream.write_all(b"OK SESSION_CAPS 1 PRIORITY_U16 MOTION_MAX_PIXELS=3000000 MOTION_MAX_FPS=15 MOTION_MAX_PIXELS_PER_SECOND=45000000\n")?,
             "REGION_CAPS"=>stream.write_all(b"OK REGION_CAPS 1\n")?,
+            "FRAME_META_CAPS"=>stream.write_all(crate::frame_meta::FRAME_META_CAPS.as_bytes())?,
             "SESSION 1" if binding.is_none()=>return serve_session(stream,d),
             "QUIT"=>return Ok(()),
             _ if command.starts_with("LEASE ") && binding.is_none()=>match d.authenticate(&stream,&command){Ok(lease)=>{binding=Some(lease);stream.write_all(b"OK LEASE\n")?;},Err(_)=>{stream.write_all(b"ERR stale or invalid lease\n")?;return Ok(());}},

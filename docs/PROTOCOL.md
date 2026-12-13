@@ -22,6 +22,8 @@ Image commands and their binary responses include:
 | `CAPTURE_COARSE SEQ W H [GRAY16\|RAW10]` | `OTH1` or `ORT1` | One coarse full-sensor thumbnail; omitted format defaults to GRAY16 |
 | `CAPTURE_GLOBAL SEQ W H [GRAY16\|RAW10]` | `OTH1` or `ORT1` | One low-bandwidth full-field thumbnail using native 4x4 binning and 2x sensor scaling; omitted format defaults to GRAY16 |
 | `STREAM_EYES SEQ LX LY RX RY W H [FRAMES [EVERY CW CH]]` | `ORE1`, optionally `OTH1` and `OTM1` | Paired RAW10 eye stream used by the existing tracker |
+| `FRAME_META_CAPS` | text | Unleased: `OK FRAME_META_CAPS 1 EXPOSURE_LADDER 1` |
+| `FRAME_META 1`, then `STREAM_EYES`, `STREAM_REGIONS` or `CAPTURE_CURRENT` | `OK FRAME_META 1`, then version-2 packets | Per-connection opt-in to 128-byte headers |
 | `QUIT` | none | Close the client connection |
 
 The control endpoint accepts one line-oriented command per TCP connection:
@@ -33,9 +35,10 @@ The control endpoint accepts one line-oriented command per TCP connection:
 | `FOCUS STATUS` | Read target, estimated readback, settled state, remaining time, and generation |
 | `FOCUS SET P` | Set an absolute host-bounded VCM position |
 | `FOCUS STEP D` | Apply a signed host-bounded VCM step |
-| `EXPOSURE GET` | Read coarse exposure lines and frame length |
-| `EXPOSURE SET L` | Set coarse exposure lines and extend frame length when required |
-| `EXPOSURE STEP D` | Apply a signed exposure-line step |
+| `EXPOSURE GET` | Read coarse exposure lines and frame length (ladder mode adds `REAL_LINES` and `REAL_GAIN`) |
+| `EXPOSURE SET L [G]` | Set coarse exposure lines and extend frame length when required; optional analogue gain code `G` |
+| `EXPOSURE STEP D [G]` | Apply a signed exposure-line step; optional analogue gain code `G` |
+| `EXPOSURE_MODE LADDER\|DIRECT` | Opt into or out of the gain ladder for the current lease |
 | `ROI SET LX LY RX RY W H` | Set absolute left/right eye regions used by the host tracking loop |
 
 Focus commands expose the actuator control surface used by a host autofocus
@@ -154,6 +157,176 @@ same-size old-origin frames have the same dimensions and pixel format. The
 two-frame settling rule therefore remains a hardware-tested assumption to
 recheck for this extension, not a measured physical exposure boundary or a
 zero-frame-loss claim.
+
+## Frame metadata, packet version 2
+
+A client opts in per data connection: send `FRAME_META 1`, wait for
+`OK FRAME_META 1`, then send one of `STREAM_EYES`, `STREAM_REGIONS` or
+`CAPTURE_CURRENT`. Any other command after the opt-in gets
+`ERR FRAME_META applies to STREAM_EYES, STREAM_REGIONS and CAPTURE_CURRENT`.
+`FRAME_META_CAPS` (unleased, like `REGION_CAPS`) advertises the extension.
+Without the opt-in every packet stays byte-identical version 1 (64 bytes).
+`OTM1` telemetry stays version 1 on an opted-in connection; `ORT1`, `ORG1`,
+`OTH1` and `ORE1` become version 2. There is no checksum.
+
+Version 2 keeps bytes 0x00..0x3F unchanged except packet version (2) and
+header bytes (128), and adds, little-endian:
+
+```text
+0x40  u32  flags (below)
+0x44  u32  exposure_counter: bumped by every EXPOSURE SET/STEP and by every
+           geometry retune that writes a different exposure
+0x48  u16  exposure_lines in effect for this frame
+0x4a  u16  frame_length in effect (the sensor uses max(frame_length, lines + 48))
+0x4c  u16  analogue gain code (SMIA 0x0204)
+0x4e  u16  digital gain (0x020E, 0x0100 = 1x)
+0x50  u32  line_time_ns
+0x54  u32  sensor frame count (0x0005 extended over its 1..254 wrap)
+0x58  u64  exposure_start_ns of the packet's first row (worked out, below)
+0x60  u16  focus readback (VCM registers 0x03/0x04)
+0x62  u16  focus target
+0x64  u32  focus command counter; bit 31 = settled
+0x68  u16  black level (0x0008 DATA_PEDESTAL)
+0x6a  u16  CFA phase: low byte sensor_x % 4, high byte sensor_y % 4
+0x6c  u32  region generation
+0x70  u32  readout: binning | scale << 8 | resolution << 16
+0x74  u16  correction state: bit0 0x0B04 BLC, bit1 0x0B05 mapped couplet,
+           bit2 0x0B06 single defect, bit3 0x0B08 dynamic couplet
+0x76  u16  ladder equivalent lines (0 when the ladder is off)
+0x78  8 bytes reserved, zero
+```
+
+Flags: bit 0 exposure from sensor, 1 frame length from sensor, 2 analogue
+gain from sensor, 3 digital gain from sensor, 4 line time from sensor,
+5 frame counter from hardware, 6 exposure start from sensor, 7 focus from
+VCM, 8 black level from sensor, 9 correction state from sensor, 16 ladder
+active, 17 exposure change pending (this frame may still carry the previous
+exposure). Clear "from sensor" bits mean the value is worked out by the
+service. On the PW203 today the flags read 0x3A8: digital gain, black level
+and correction state are read from the sensor at each mode change, the frame
+counter is read per buffer, and focus is read back from the VCM; exposure,
+frame length, gain and exposure start are worked out.
+
+Register names and addresses follow the SMIA/CCS definitions in
+`drivers/media/i2c/smiapp/smiapp-reg-defs.h` of the infinity6c kernel tree
+(OpenIPC linux, commit d17f67f1). Values read on the camera (read-only):
+pedestal 0x0008 = 64, pixel order 0x0006 = 1 (RGGB), digital gain 0x020E =
+0x0100, digital gain limits 0x0100..0xFFFF, correction registers
+0x0B04/05/06/08 = 1/1/1/0 (state 0x7), analogue gain limits 0..1008 step 1,
+coarse integration minimum 1, maximum margin 0x1006 = 48 lines, external
+clock 24 MHz. The service reads these registers and never writes black
+level or correction state.
+
+### Where the values come from
+
+Embedded data is not available. The sensor's frame format descriptors
+(0x0040..) list 2 embedded rows ahead of the image, but the VIF buffer is
+exactly stride x height (5760000 = 10000 x 576 in 1x1, 3840000 = 2560 x 1500
+in 4x4), so the rows do not reach memory. The MI_SYS buffer info carries no
+usable timestamp (offset 0 is zero) and its sequence at offset 0x14 counts
+delivered buffers, not sensor frames.
+
+The "in effect" values are therefore worked out from the frame counter
+(0x0005, which counts 1..254 and wraps 254 -> 1) and a latch measured on the
+camera: an exposure released under group hold (0x0104) first shows in the
+frame 3 counts after the counter read right after the release. Releases late
+in a frame latched one frame later; the service now defers a release that
+would fall in the last 2 ms of the band readout (band height x line time
+after a prompt dequeue) until the counter advances. Measured on 60
+random-phase steps between 650 and 1000 lines (STREAM_EYES 256x128 crops,
+brightness ratio 1.52 per step): 60/60 stamps matched the pixels. A buffer
+whose dequeue had to wait is "fresh" and takes the counter value at dequeue;
+a buffer that was already queued is taken as one frame earlier.
+
+Line time, measured from frame intervals: 34.049 us in 1x1 (median of 1446
+intervals at frame length 700), 7.258 us in 4x4 (100 frames at frame length
+15661). With 1000 lines at frame length 1001, frames ran 35.65 ms: the sensor
+extends the frame to lines + 48, and the stamped frame length is that value.
+
+`exposure_start_ns` is worked out: dequeue wall time, less the frames the
+buffer waited, less the band readout (height x line time), less the exposure
+lines x line time; each crop adds its row offset x line time. It is an
+estimate on the camera's wall clock, not a hardware timestamp.
+
+Black level: frames at 1 line and gain 0 average 64.002 codes over the 1x1
+band; signal above 64 against exposure lines is linear with an intercept of
+about 0.2 codes. At gain 994 and 1008 the 1-line mean rises to 64.21 and
+64.47.
+
+CFA: the sensor is quad Bayer. Over a full 8000x6000 1x1 capture the 2x2
+same-colour blocks by absolute (y % 4, x % 4) are R at (0-1, 0-1), G at
+(0-1, 2-3) and (2-3, 0-1), B at (2-3, 2-3); the two G sites agree to 1 %
+across bright tiles. This matches 0x0006 = 1.
+
+### Analogue gain argument
+
+`EXPOSURE SET L G` and `EXPOSURE STEP D G` write the gain code under the same
+group hold as the lines, clamped to 0..1008, bump the exposure counter, and
+reply `OK EXPOSURE L FRAME_LENGTH F GAIN G` with the clamped code. Without
+`G` the reply and behaviour are unchanged and the gain read back stays.
+
+### GAIN
+
+Measured on the PW203 on 2026-12-13 with a static, dark evening room (no
+uniform target): 1x1 band at origin 0,2712, columns 1000..6999, 10 frames per
+setting at 20000 lines (0.68 s) and 10 dark frames at 1 line, per gain code.
+Signal is the mean above the 1-line black; the photon transfer slope K is
+the fit of temporal variance against mean (var = rn^2 + K x mean) per quad
+site, unclipped pixels only.
+
+| code | 1024/(1024-code) | measured signal ratio | K green (codes/e) | read noise (codes) | read noise (e) | e at full scale (959 codes) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 1.00 | 1.00 | 0.150 | 0.72 | 4.8 | 6400 |
+| 256 | 1.33 | 1.34 | 0.167 | 0.82 | 4.9 | 5740 |
+| 512 | 2.00 | 1.98 | 0.245 | 1.03 | 4.2 | 3920 |
+| 768 | 4.00 | 3.98 | 0.479 | 1.62 | 3.4 | 2000 |
+| 896 | 8.00 | 7.98 | 0.775 | 2.78 | 3.6 | 1240 |
+| 960 | 16.0 | 15.99 | 1.93 | 5.17 | 2.7 | 496 |
+| 994 | 34.1 | 33.63 | 7.24 | 10.51 | 1.45 | 133 |
+| 1008 | 64.0 | 62.22 | 12.7 | 19.06 | 1.50 | 76 |
+
+The signal follows 1024/(1024-code) within 1.5 % up to code 994 and 2.8 % at
+1008. At code 994 K is 7.5 (Gr), 7.0 (Gb), 6.6 (R) and 5.7 (B) codes/e; the
+corpus value GAIN_REAL=5.9 (Stargate frames/slice/fanout.env) sits inside
+that spread, and RN_REAL=8.5..11 codes brackets the measured 10.5. K does not
+scale with the gain law across the range (K / law is about 0.12 for codes
+256..960 and about 0.20 for 994 and 1008); the cause is not known, so the
+electron figures at 994 and above carry that uncertainty. The low-gain rows
+rest on 3..30 codes of signal. The clip point is 1023 codes; full well was
+not reached in this scene, so the "e at full scale" column is the 10-bit
+range divided by K, not a full-well measurement.
+
+Maximum usable gain: 994. Read noise in electrons stops improving above it
+(1.45 e at 994, 1.50 e at 1008) while the range halves.
+
+### Gain ladder
+
+`EXPOSURE_MODE LADDER` (control port, current lease only; a new lease always
+starts `DIRECT`) makes `EXPOSURE SET/STEP` values "equivalent lines" at the
+reference gain code 994. For a request R the service takes
+L = min(R x gain(994) / gain(G_min), B), picks the lowest gain code G with
+L x gain(G) >= R x gain(994) (G between G_min and 994), then re-rounds L so
+L x gain(G) is closest to R x gain(994); once G reaches 994, L exceeds B.
+Both registers go under one group hold with frame length max(base, L + 48). Replies echo both:
+`OK EXPOSURE R FRAME_LENGTH F REAL_LINES L REAL_GAIN G`; an explicit gain
+argument is refused in ladder mode. Version-2 packets stamp the real L and G,
+set flag bit 16 and carry R at 0x76.
+
+B = 1400 lines and G_min = code 0 are UNSOURCED choices. At 34.049 us per
+line B is 47.7 ms of exposure (motion blur budget) and a frame length of at
+least 1448 lines, about 20.3 fps, against about 42 fps at today's frame
+length 700. Examples measured on the camera: R = 650 -> L 1387, G 960;
+R = 20 -> L 683, G 0; R = 5000 -> L 5000, G 994.
+
+### Known limitation
+
+A `SENSOR SET` after an exposure change that altered the frame length is
+handled as a geometry retune, and `Sensor::prepare_geometry_live` writes the
+mode's base exposure, frame length and gain (`camera-service/src/main.rs`,
+the 0x0202/0x0340/0x0204 writes in `prepare_geometry_live`; present since
+`5508096`). The control thread keeps its own value, so `EXPOSURE GET` can
+disagree with the sensor afterwards. Version-2 stamps follow the sensor and
+the retune bumps the exposure counter.
 
 ## Pending hardware validation procedure
 
